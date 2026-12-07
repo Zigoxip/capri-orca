@@ -1,0 +1,2194 @@
+diff --git a/src/brain.rs b/src/brain.rs
+index 45c27e356b94a94610b3f8040fbe2d41275b4d9c..5dabfa129877a2ca325d2d65c8f904fa59e8fbc0 100644
+--- a/src/brain.rs
++++ b/src/brain.rs
+@@ -1663,7 +1663,7 @@ impl Brain {
+         self.pending.is_none()
+             && !self.mode.active()
+             && !matches!(self.mode, Mode::Sulking { .. })
+-            && self.cold_until.is_none_or(|u| t >= u)
++            && !self.sulking(t)
+     }
+ 
+     /// He patted her through the sulk: over at once (no far move), her back no longer to him.
+@@ -1761,7 +1761,7 @@ impl Brain {
+                 }
+                 let answered = matches!(touch, Touch::Typing | Touch::Submit | Touch::PromptAnswer);
+                 // A pat in her sulk or its cold shoulder makes up (S14).
+-                let cold = matches!(self.mode, Mode::Sulking { .. }) || self.cold_until.is_some_and(|u| t < u);
++                let cold = matches!(self.mode, Mode::Sulking { .. }) || self.sulking(t);
+                 if touch == Touch::Headpat && cold && !self.asleep() {
+                     self.make_up(t);
+                     return;
+@@ -2113,6 +2113,10 @@ impl Brain {
+     pub fn enabled(&self) -> bool {
+         self.enabled
+     }
++    /// True during the sulk and until the cold shoulder ends.
++    pub fn sulking(&self, now: f64) -> bool {
++        self.cold_until.is_some_and(|until| now < until)
++    }
+     pub fn dnd_left(&self, now: f64) -> Option<f64> {
+         self.dnd_until.filter(|&d| d > now).map(|d| d - now)
+     }
+@@ -3030,6 +3034,15 @@ mod tests {
+         assert!(r.log.iter().all(|(_, i)| *i != Intent::Emote(EmoteKey::MakeUp)));
+     }
+ 
++    #[test]
++    fn sulking_status_expires_without_waiting_for_a_reaction() {
++        let mut b = brain(5);
++        b.on_event(BrainEvent::Control(Ctl::Force(Force::Sulk)), 0.0);
++        let until = b.tuning.sulk_s + b.tuning.cold_shoulder_s;
++        assert!(b.sulking(until - 0.1));
++        assert!(!b.sulking(until));
++    }
++
+     #[test]
+     fn perch_close_teleport_or_fall_split() {
+         // A window she sits on closes: 55 % a teleport to another window's top, else the fall.
+diff --git a/src/brainview.rs b/src/brainview.rs
+index f4954a7996258648e01410522cf8d857e95c05b0..79d08b740d5219650cc8d5b27fddfc3d0824b895 100644
+--- a/src/brainview.rs
++++ b/src/brainview.rs
+@@ -265,8 +265,8 @@ pub(super) struct BrainHost {
+     kick: Option<(Instant, f32)>,
+     /// An insist beat's leg kick while hanging (start, direction).
+     leg_kick: Option<(Instant, f32)>,
+-    /// Her cold shoulder after a sulk (`React::Cold`): her back to his window.
+-    pub cold: bool,
++    /// The sulking state last sent to the avatar and Line.
++    sulk_status_last: bool,
+     /// Hanging or clinging: the ragdoll chain she swings on (a gentle pumped pendulum).
+     pub swing: Option<BidSwing>,
+     /// Float to float: an eased drift in short bursts (moves only, no redraw).
+@@ -323,8 +323,13 @@ fn rect_json(r: &WinRect) -> serde_json::Value {
+ 
+ impl BrainHost {
+     /// Sulking, or her cold shoulder after it: her tag says so.
+-    pub fn sulky(&self) -> bool {
+-        self.cold || self.sulk_sit
++    pub(super) fn sulky(&self, now: Instant) -> bool {
++        self.brain.sulking(self.bnow(now))
++    }
++
++    pub(super) fn sulk_status_changed(&mut self, now: Instant) -> bool {
++        let sulky = self.sulky(now);
++        std::mem::replace(&mut self.sulk_status_last, sulky) != sulky
+     }
+ 
+     pub fn queued_mut(&mut self) -> &mut Vec<EmoteKey> {
+@@ -528,7 +533,7 @@ impl Avatar {
+             drift: None,
+             drop_in: None,
+             leg_kick: None,
+-            cold: false,
++            sulk_status_last: false,
+             marker: None,
+             marker_shown: None,
+             pulse: None,
+@@ -2190,11 +2195,8 @@ impl Avatar {
+                 }
+             }
+             React::Cold(on) => {
+-                if let Some(h) = &mut self.brain {
+-                    h.cold = on;
+-                }
+                 if on {
+-                    if let Some(away) = self.cold_away() {
++                    if let Some(away) = self.cold_away(now) {
+                         self.face(away, "cold", now, false);
+                     }
+                     let steps = self.pack.behaviour.brain.cold.clone();
+@@ -2653,8 +2655,8 @@ impl Avatar {
+ 
+     /// Her cold shoulder (after a sulk): the way that turns her back to his window (or the
+     /// pointer, with nothing focused).
+-    pub(super) fn cold_away(&self) -> Option<bool> {
+-        if !self.brain.as_ref().is_some_and(|h| h.cold) {
++    pub(super) fn cold_away(&self, now: Instant) -> Option<bool> {
++        if !self.brain.as_ref().is_some_and(|h| h.sulky(now)) {
+             return None;
+         }
+         let x = self.brain_focused().map_or(self.brain_cursor().0, |f| f.center().0);
+diff --git a/src/control.rs b/src/control.rs
+index 3c97e97d1a2d9a4c6bc24dfb7738ff6f9d86d253..8d1d9ec53ee63af062e542a67ff465ae34e47f59 100644
+--- a/src/control.rs
++++ b/src/control.rs
+@@ -24,6 +24,8 @@ pub enum Command {
+     Mood(Mood),
+     Clip(String),
+     Say(String),
++    SpeakNotice(String),
++    Comment(String),
+     /// Put the avatar's ground point (feet) at root pixel (x, y): a teleport, or an
+     /// instant move with `now`.
+     Pos(i32, i32, bool),
+@@ -348,6 +350,8 @@ impl Command {
+             "clip" if !rest.is_empty() => Command::Clip(rest.to_owned()),
+             // `\n` in the line stands for a newline (the protocol is one command per line).
+             "say" if !rest.is_empty() => Command::Say(rest.replace("\\n", "\n")),
++            "speak-notice" if !rest.is_empty() => Command::SpeakNotice(rest.to_owned()),
++            "comment" if !rest.is_empty() => Command::Comment(rest.replace("\\n", "\n")),
+             "pos" => {
+                 let mut it = rest.split_whitespace();
+                 let num = |v: Option<&str>| v.and_then(|v| v.parse::<i32>().ok());
+diff --git a/src/line.rs b/src/line.rs
+index 1efab7820f88c47aab49135e6540fa4656273bb4..5855f713a419ab00f7b5ff328e671ff11e017ed2 100644
+--- a/src/line.rs
++++ b/src/line.rs
+@@ -160,6 +160,8 @@ pub enum Ask {
+     Page(Page),
+     /// A setting changed on the Settings page: written to settings.toml and applied.
+     Pref(Pref),
++    /// The commentator's runtime switch from the Settings page.
++    Commentator(bool),
+ }
+ 
+ /// Her own words' button with no brain (her first words, NO BRAIN YET with none picked): the
+diff --git a/src/line/settings.rs b/src/line/settings.rs
+index 0c248e2f12339f4ec22b9f2ba7e14f9c3b86905c..f94c42e13d25df207f4a4a8bc595c8636f9fa85f 100644
+--- a/src/line/settings.rs
++++ b/src/line/settings.rs
+@@ -101,6 +101,8 @@ pub struct Prefs {
+     pub wake: bool,
+     /// `[voice] enabled`: "HEY CAPRI" is dim while it is off.
+     pub voice: bool,
++    /// Commentator state, when the launcher supplies the switch.
++    pub commentator: Option<bool>,
+     /// `CAPRI 1.3.0 · SYNAPS 0.12.0 · SONNET 4.6`.
+     pub about: String,
+     /// Her BRAIN: the model she thinks with and whether it has a login (`brain` above is her
+@@ -119,6 +121,7 @@ pub struct Prefs {
+ pub enum Pref {
+     Attention(Attention),
+     Wake(bool),
++    VoiceMode(bool),
+     /// Her own session's model (`[session] model`), always written out: a removed key wouldn't
+     /// move a live session back. One of `provider::ALL`'s models, or a local server's
+     /// (`provider::local_model`).
+@@ -131,6 +134,7 @@ impl Pref {
+         match self {
+             Pref::Attention(a) => Edit::Set("brain", "attention", a.key().into()),
+             Pref::Wake(on) => Edit::Set("voice", "wake_word", on.into()),
++            Pref::VoiceMode(on) => Edit::Set("voice", "enabled", on.into()),
+             Pref::Model(m) => Edit::Set("session", "model", m.into()),
+         }
+     }
+@@ -140,6 +144,7 @@ impl Pref {
+         match self {
+             Pref::Attention(a) => s.brain.attention = a,
+             Pref::Wake(on) => s.voice.wake_word = on,
++            Pref::VoiceMode(on) => s.voice.enabled = on,
+             Pref::Model(m) => s.session.model = Some(m.to_string()),
+         }
+     }
+@@ -149,6 +154,7 @@ impl Pref {
+         match self {
+             Pref::Attention(a) => p.attention = a,
+             Pref::Wake(on) => p.wake = on,
++            Pref::VoiceMode(on) => p.voice = on,
+             Pref::Model(m) => p.mind.model = Some(m.to_string()),
+         }
+     }
+@@ -161,7 +167,7 @@ pub fn asked<'a>(pending: impl Iterator<Item = &'a Pref>, attention: Attention,
+     pending.fold((attention, wake), |(a, w), p| match *p {
+         Pref::Attention(x) => (x, w),
+         Pref::Wake(x) => (a, x),
+-        Pref::Model(_) => (a, w),
++        Pref::VoiceMode(_) | Pref::Model(_) => (a, w),
+     })
+ }
+ 
+@@ -242,11 +248,17 @@ pub enum SetRow {
+     Brain,
+     Attention,
+     Wake,
++    Commentator,
+     About,
+ }
+ 
+-pub fn set_rows(_: &Prefs) -> Vec<SetRow> {
+-    vec![SetRow::Brain, SetRow::Attention, SetRow::Wake, SetRow::About]
++pub fn set_rows(p: &Prefs) -> Vec<SetRow> {
++    let mut rows = vec![SetRow::Brain, SetRow::Attention, SetRow::Wake];
++    if p.commentator.is_some() {
++        rows.push(SetRow::Commentator);
++    }
++    rows.push(SetRow::About);
++    rows
+ }
+ 
+ const ATTENTION: [Attention; 3] = [Attention::Mix, Attention::HangOnly, Attention::Off];
+@@ -256,6 +268,7 @@ const ATTENTION: [Attention; 3] = [Attention::Mix, Attention::HangOnly, Attentio
+ pub enum Act {
+     Nothing,
+     Pref(Pref),
++    Commentator(bool),
+     /// ABOUT's COPY: the versions, for a bug report.
+     Copy,
+     /// To a page (BRAIN's ⏎: the Brain screen).
+@@ -603,7 +616,9 @@ pub fn list_key(key: &str, sel: usize, p: &Prefs) -> (usize, Act) {
+         // Each locked while what it tunes is off ([brain] / [voice] enabled: his, in the file).
+         ("left", SetRow::Attention) if p.brain => Act::Pref(Pref::Attention(step(p.attention, -1))),
+         ("right" | "space" | "enter", SetRow::Attention) if p.brain => Act::Pref(Pref::Attention(step(p.attention, 1))),
++        ("left" | "right" | "space" | "enter", SetRow::Wake) if crate::voice::russian_wake() => Act::Pref(Pref::VoiceMode(!p.voice)),
+         ("left" | "right" | "space" | "enter", SetRow::Wake) if p.voice => Act::Pref(Pref::Wake(!p.wake)),
++        ("left" | "right" | "space" | "enter", SetRow::Commentator) => p.commentator.map_or(Act::Nothing, |on| Act::Commentator(!on)),
+         ("enter", SetRow::About) => Act::Copy,
+         ("right" | "space" | "enter", SetRow::Brain) => Act::Go(Page::Brain),
+         _ => Act::Nothing,
+@@ -617,7 +632,8 @@ pub fn hint(p: &Prefs, sel: usize) -> &'static str {
+     match rows[sel.min(rows.len() - 1)] {
+         SetRow::Brain => "↑↓ pick · ⏎ open · esc chat",
+         SetRow::Attention if p.brain => "↑↓ pick · ←→ change · esc chat",
+-        SetRow::Wake if p.voice => "↑↓ pick · ←→ change · esc chat",
++        SetRow::Wake if p.voice || crate::voice::russian_wake() => "↑↓ pick · ←→ change · esc chat",
++        SetRow::Commentator => "↑↓ pick · ⏎ toggle · esc chat",
+         SetRow::Attention | SetRow::Wake => "↑↓ pick · esc chat",
+         SetRow::About => "↑↓ pick · ⏎ copy · esc chat",
+     }
+@@ -1022,6 +1038,13 @@ impl Line {
+                 }
+                 (self.on_ask)(Ask::Pref(p), cx).ok();
+             }
++            Act::Commentator(on) => {
++                if (self.on_ask)(Ask::Commentator(on), cx).is_ok()
++                    && let Some(prefs) = &mut self.snap.prefs
++                {
++                    prefs.commentator = Some(on);
++                }
++            }
+             Act::Copy => {
+                 let about = self.snap.prefs.as_ref().map(|p| p.about.clone()).unwrap_or_default();
+                 (self.on_ask)(Ask::Copy(format!("{about} · {} · {}", std::env::consts::OS, std::env::consts::ARCH)), cx).ok();
+@@ -1548,10 +1571,9 @@ impl Line {
+                     }
+                     SetRow::Wake => {
+                         out.push(section("VOICE"));
+-                        // Voice off ([voice] enabled = false): the word can't be heard, so OFF is
+-                        // what runs; the group is locked to the file.
+-                        let live = p.voice;
+-                        let cur = p.wake && live;
++                        let voice_mode = crate::voice::russian_wake();
++                        let live = voice_mode || p.voice;
++                        let cur = p.voice && (voice_mode || p.wake);
+                         let segs = [("ON", true), ("OFF", false)].map(|(l, v)| {
+                             seg(l, cur == v, live, SharedString::from(format!("set-wake-{l}"))).when(live, |d| {
+                                 d.cursor_pointer().on_mouse_down(
+@@ -1559,7 +1581,9 @@ impl Line {
+                                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                         cx.stop_propagation();
+                                         this.sel = ix;
+-                                        if this.snap.prefs.as_ref().is_some_and(|p| p.voice && p.wake != v) {
++                                        if voice_mode {
++                                            this.settings_act(Act::Pref(Pref::VoiceMode(v)), window, cx);
++                                        } else if this.snap.prefs.as_ref().is_some_and(|p| p.voice && p.wake != v) {
+                                             this.settings_act(Act::Pref(Pref::Wake(v)), window, cx);
+                                         }
+                                         cx.notify();
+@@ -1569,13 +1593,38 @@ impl Line {
+                         });
+                         out.push(
+                             row(ix, on)
+-                                .child(label("\u{201c}HEY CAPRI\u{201d}", on, (!live).then_some("voice is off"), 170.0))
++                                .child(label(if voice_mode { "ГОЛОСОВОЙ РЕЖИМ" } else { "\u{201c}HEY CAPRI\u{201d}" }, on, (!live).then_some("voice is off"), 170.0))
+                                 .child(div().flex_1())
+                                 .children((!live).then(|| lock("locked · settings.toml")))
+                                 .child(track(live).children(segs))
+                                 .into_any_element(),
+                         );
+                     }
++                    SetRow::Commentator => {
++                        out.push(section("SCREEN"));
++                        let segs = [("ON", true), ("OFF", false)].map(|(l, value)| {
++                            seg(l, p.commentator == Some(value), true, SharedString::from(format!("set-commentator-{l}")))
++                                .cursor_pointer()
++                                .on_mouse_down(
++                                    MouseButton::Left,
++                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
++                                        cx.stop_propagation();
++                                        this.sel = ix;
++                                        if this.snap.prefs.as_ref().and_then(|p| p.commentator) != Some(value) {
++                                            this.settings_act(Act::Commentator(value), window, cx);
++                                        }
++                                        cx.notify();
++                                    }),
++                                )
++                        });
++                        out.push(
++                            row(ix, on)
++                                .child(label("COMMENTATOR", on, Some("active window"), 170.0))
++                                .child(div().flex_1())
++                                .child(track(true).children(segs))
++                                .into_any_element(),
++                        );
++                    }
+                     SetRow::About => {
+                         out.push(section("ABOUT"));
+                         out.push(
+@@ -1759,7 +1808,7 @@ mod tests {
+     }
+ 
+     fn prefs() -> Prefs {
+-        Prefs { attention: Attention::Mix, brain: true, wake: true, voice: true, about: "CAPRI 1.3.0".into(), mind: mind("claude-sonnet-4-6", Some(true)), says: None, new: 0, signing: None }
++        Prefs { attention: Attention::Mix, brain: true, wake: true, voice: true, commentator: None, about: "CAPRI 1.3.0".into(), mind: mind("claude-sonnet-4-6", Some(true)), says: None, new: 0, signing: None }
+     }
+ 
+     /// Her brain on `model`, a daemon on this machine; `signed_in`: a login (None: can't tell).
+diff --git a/src/lineview.rs b/src/lineview.rs
+index 2088a83c5ac509715eb359675dca785d25d0adf1..6298765b11fc9089abe60c5287f871d22cca4304 100644
+--- a/src/lineview.rs
++++ b/src/lineview.rs
+@@ -27,6 +27,7 @@ const LINE_GAP: f32 = 12.0;
+ const LINE_H0: f32 = 120.0;
+ /// Rows the Line holds (the transcript's tail).
+ const ROWS_MAX: usize = 240;
++const COMMENTATOR_FLAG: &str = "CAPRI_TRIAL_COMMENTATOR_FLAG";
+ 
+ /// settings.toml writes, one at a time (`settings_write`).
+ pub(super) type PrefsIo = WriteQueue<PrefJob>;
+@@ -621,11 +622,16 @@ impl Avatar {
+         let mark = self.session.as_ref().and_then(|s| s.link.mark()).unwrap_or_else(|| "SYNAPS · OFFLINE".into());
+         let running = self.brain.as_ref().map_or(Attention::Off, |h| h.settings.brain.attention);
+         let (attention, wake) = crate::line::asked(self.prefs_io.pending().map(|j| &j.pref), running, self.voice.cfg.wake_word);
++        let voice = self.prefs_io.pending().filter_map(|j| match j.pref {
++            Pref::VoiceMode(on) => Some(on),
++            _ => None,
++        }).last().unwrap_or(self.voice.cfg.enabled);
+         Prefs {
+             attention,
+             brain: self.attention_live(),
+             wake,
+-            voice: self.voice.cfg.enabled,
++            voice,
++            commentator: std::env::var_os(COMMENTATOR_FLAG).map(|path| std::path::Path::new(&path).is_file()),
+             about: format!("CAPRI {} · {mark}", env!("CARGO_PKG_VERSION")),
+             mind: self.mind_now(),
+             says: self.prefs_says.clone(),
+@@ -930,6 +936,8 @@ impl Avatar {
+                     }
+                     Pref::Wake(true) => "Say my name, I'll hear it.".into(),
+                     Pref::Wake(false) => "I'll stop listening for my name.".into(),
++                    Pref::VoiceMode(true) => "Голосовой режим включён.".into(),
++                    Pref::VoiceMode(false) => "Текстовый режим включён.".into(),
+                     Pref::Model(m) => match held {
+                         None => {
+                             let said = format!("{} it is. Your next message runs on it.", provider::model_spoken(m));
+@@ -952,6 +960,10 @@ impl Avatar {
+             let r = self.settings_reload(Instant::now());
+             elog!("synaps-avatar: settings reload, again now the writes are in: {r}");
+         }
++        if matches!(p, Pref::VoiceMode(_)) {
++            self.voice_keepalive(Instant::now(), cx);
++            self.schedule(cx);
++        }
+         self.line_push(cx);
+         cx.notify();
+     }
+@@ -961,6 +973,10 @@ impl Avatar {
+     /// `[session]` as read with the write (her brain off: none held here).
+     fn pref_apply(&mut self, p: Pref, session: Option<crate::settings::SessionSettings>) -> Option<&'static str> {
+         match p {
++            Pref::VoiceMode(_) => {
++                let r = self.settings_reload(Instant::now());
++                elog!("synaps-avatar: voice mode settings reload: {r}");
++            }
+             Pref::Attention(a) => {
+                 if let Some(h) = &mut self.brain {
+                     p.apply(&mut h.settings);
+@@ -1168,6 +1184,20 @@ impl Avatar {
+                 self.set_pref(p, cx);
+                 Ok(())
+             }
++            Ask::Commentator(on) => {
++                let path = std::env::var_os(COMMENTATOR_FLAG).ok_or("Commentator is unavailable")?;
++                let result = if on {
++                    std::fs::File::create(path).map(drop)
++                } else {
++                    match std::fs::remove_file(path) {
++                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++                        result => result,
++                    }
++                };
++                self.prefs_says = result.as_ref().err().map(|e| format!("Commentator switch failed: {e}"));
++                self.line_push(cx);
++                result.map_err(|e| e.to_string())
++            }
+             Ask::SignIn(p) => {
+                 self.sign_in(p, None, cx);
+                 Ok(())
+@@ -1342,6 +1372,7 @@ mod unseen_tests {
+             page: None,
+             raw: String::new(),
+             collapsed: false,
++            commentary: false,
+             stream: true,
+             more: false,
+             fit: crate::bubblefit::Grow::default(),
+diff --git a/src/menu.rs b/src/menu.rs
+index 6f14fee2f08a6800aab5eef09918ab721eef719e..9b4c1561aeeeae668299cdb09de1cf0d75b4bfc6 100644
+--- a/src/menu.rs
++++ b/src/menu.rs
+@@ -23,6 +23,8 @@ pub enum Item {
+     Attention(Option<Attention>),
+     /// HANDS-FREE TALK, or END HANDS-FREE.
+     HandsFree,
++    /// The trial's voice input and playback switch.
++    VoiceMode,
+     /// COPY LAST REPLY.
+     Copy,
+     /// SETTINGS.
+@@ -32,7 +34,7 @@ pub enum Item {
+ }
+ 
+ /// Every pick, each once.
+-const ALL: [Item; 11] = [
++const ALL: [Item; 12] = [
+     Item::ShowHide,
+     Item::Reset,
+     Item::Dnd,
+@@ -41,6 +43,7 @@ const ALL: [Item; 11] = [
+     Item::Attention(Some(Attention::HangOnly)),
+     Item::Attention(Some(Attention::Off)),
+     Item::HandsFree,
++    Item::VoiceMode,
+     Item::Copy,
+     Item::Settings,
+     Item::Quit,
+@@ -61,6 +64,7 @@ impl Item {
+             Item::Copy => 9,
+             Item::Settings => 10,
+             Item::Quit => 11,
++            Item::VoiceMode => 12,
+         }
+     }
+ 
+@@ -76,6 +80,7 @@ impl Item {
+             Item::Dnd => "menu-dnd",
+             Item::Attention(_) => "menu-attention",
+             Item::HandsFree => "menu-handsfree",
++            Item::VoiceMode => "menu-voice-mode",
+             Item::Copy => "menu-copy",
+             Item::Settings => "menu-settings",
+             Item::Quit => "menu-quit",
+@@ -115,6 +120,8 @@ pub struct State {
+     pub attention: Option<Attention>,
+     /// Hands-free on; None: no row (voice off, or `[voice] handsfree` off).
+     pub handsfree: Option<bool>,
++    /// Voice mode on; None outside the Russian trial.
++    pub voice_mode: Option<bool>,
+     /// QUIT was clicked once on her menu: the next click quits.
+     pub quit_armed: bool,
+     /// Why ATTENTION's last pick didn't stick (`line::MenuSave::says`: the write refused, or
+@@ -128,7 +135,7 @@ pub struct State {
+ impl std::hash::Hash for State {
+     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+         (self.quitting, self.teleporting, self.held, self.intro, self.hidden).hash(h);
+-        (self.dnd, self.attention.map(Attention::key), self.handsfree, self.quit_armed, self.unsaved, self.no_brain).hash(h);
++        (self.dnd, self.attention.map(Attention::key), self.handsfree, self.voice_mode, self.quit_armed, self.unsaved, self.no_brain).hash(h);
+     }
+ }
+ 
+@@ -145,6 +152,7 @@ pub fn enabled(item: Item, s: &State) -> bool {
+         Item::ShowHide => s.hidden || !moving,
+         Item::Reset => !moving,
+         Item::HandsFree => s.handsfree == Some(true) || !(s.hidden || s.intro),
++        Item::VoiceMode => s.voice_mode.is_some(),
+         _ => true,
+     }
+ }
+@@ -194,6 +202,10 @@ pub fn rows(s: &State) -> Vec<Row> {
+     if let Some(on) = s.handsfree {
+         v.push(Row::new(Item::HandsFree, if on { "END HANDS-FREE" } else { "HANDS-FREE TALK" }));
+     }
++    if let Some(on) = s.voice_mode {
++        let label = if on { "Выключить голосовой режим" } else { "Включить голосовой режим" };
++        v.push(Row::new(Item::VoiceMode, label));
++    }
+     v.push(Row::new(Item::Copy, "COPY LAST REPLY"));
+     v.push(Row { lead: s.hidden, ..Row::new(Item::ShowHide, if s.hidden { "SHOW" } else { "HIDE" }) });
+     v.push(Row::new(Item::Settings, if s.no_brain { "SET UP MY BRAIN" } else { "SETTINGS" }));
+diff --git a/src/menuview.rs b/src/menuview.rs
+index 5071cfd95b4dae0e422069502dbadd73563a0133..c35d5a4d450ef5f8ee66c41fd22807f7c8fdddd0 100644
+--- a/src/menuview.rs
++++ b/src/menuview.rs
+@@ -19,6 +19,7 @@ impl Avatar {
+             dnd: self.brain.is_some().then(|| self.dnd_on()),
+             attention: self.attention(),
+             handsfree: (self.voice_on() && self.voice.cfg.handsfree).then_some(self.voice.hf.is_some()),
++            voice_mode: crate::voice::russian_wake().then_some(self.voice_on()),
+             quit_armed: self.quit_armed.is_some(),
+             unsaved: self.menu_save.says(),
+             no_brain: self.no_brain(),
+@@ -101,6 +102,12 @@ impl Avatar {
+                     self.voice_hf_start(cx)
+                 }
+             }
++            menu::Item::VoiceMode => {
++                self.menu = None;
++                let on = !self.prefs_now().voice;
++                self.set_pref(crate::line::Pref::VoiceMode(on), cx);
++                format!("ok voice mode {}", if on { "on" } else { "off" })
++            }
+             menu::Item::Copy => {
+                 self.menu = None;
+                 self.copy_last_reply(cx)
+diff --git a/src/platform/windows/sidecar.rs b/src/platform/windows/sidecar.rs
+index 50bd945d89309f1b5269600e7bb439211a5e9666..8afe0c04d25811ac9f2837a043150d3e6641f53c 100644
+--- a/src/platform/windows/sidecar.rs
++++ b/src/platform/windows/sidecar.rs
+@@ -13,7 +13,7 @@
+ use crate::platform::BaseDir;
+ use super::dirs::base_dir;
+ use crate::logcap::{CAP, Capped};
+-use ::windows::Win32::Foundation::HANDLE;
++use ::windows::Win32::Foundation::{CloseHandle, HANDLE};
+ use ::windows::Win32::System::JobObjects::{
+     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+     JobObjectExtendedLimitInformation, SetInformationJobObject,
+@@ -67,19 +67,12 @@ pub fn voice_sidecar(on: bool, mic: &str) {
+                 );
+                 return;
+             };
+-            let job = match Job::new() {
+-                Ok(j) => j,
+-                Err(e) => {
+-                    elog!("synaps-avatar: voice: no job object ({e}): the sidecar is not started (it could outlive her)");
+-                    return;
+-                }
+-            };
+             let log = base_dir(BaseDir::State).unwrap_or_else(std::env::temp_dir).join("capri-voice").join("capri-voice.log");
+             elog!("synaps-avatar: voice: the sidecar runs from {}, its log is {}", dir.display(), log.display());
+             let mut sup = Supervisor::default();
+             loop {
+                 let mic = MIC.lock().unwrap_or_else(|p| p.into_inner()).clone();
+-                let mut once = |mic: &str| start(&dir, &log, &job, mic);
++                let mut once = |mic: &str| start(&dir, &log, mic);
+                 sup.step(WANT.load(Ordering::Relaxed), &mic, Instant::now(), &mut once);
+                 std::thread::sleep(LOOK);
+             }
+@@ -104,18 +97,17 @@ fn next_wait(prev: Duration, ran: Duration) -> Duration {
+     if ran >= GOOD_RUN { Duration::from_secs(1) } else { (prev * 2).clamp(Duration::from_secs(1), MAX_WAIT) }
+ }
+ 
+-/// A job object that kills what it holds when its last handle closes (hers: at her exit, however
+-/// she ends). Never closed while she runs.
++/// One sidecar and its descendants die when this job handle closes.
+ struct Job(HANDLE);
+ 
+ impl Job {
+     fn new() -> io::Result<Job> {
+-        let h = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?;
++        let job = Job(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.map_err(io::Error::other)?);
+         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+         let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+-        unsafe { SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) }.map_err(io::Error::other)?;
+-        Ok(Job(h))
++        unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, &info as *const _ as *const _, size) }.map_err(io::Error::other)?;
++        Ok(job)
+     }
+ 
+     fn assign(&self, c: &Child) -> io::Result<()> {
+@@ -123,6 +115,25 @@ impl Job {
+     }
+ }
+ 
++impl Drop for Job {
++    fn drop(&mut self) {
++        unsafe { CloseHandle(self.0) }.ok();
++    }
++}
++
++struct Running {
++    child: Child,
++    job: Job,
++}
++
++impl Running {
++    fn stop(self) {
++        let Self { mut child, job } = self;
++        drop(job);
++        child.wait().ok();
++    }
++}
++
+ /// `c` started in the job (`launch`), its stdout and stderr into one pipe, and from there into
+ /// `log` (`logcap::Capped`: appended, started over past `logcap::CAP` as it's written, the old one
+ /// kept as `capri-voice.old.log`) by a thread of its own that ends with the pipe: when the sidecar
+@@ -156,11 +167,13 @@ fn models_ready() -> Result<(), PathBuf> {
+ }
+ 
+ /// One start: the bundle's interpreter on `capri-voice`, no console window, in the job, on `mic`.
+-fn start(dir: &Path, log: &Path, job: &Job, mic: &str) -> io::Result<Child> {
++fn start(dir: &Path, log: &Path, mic: &str) -> io::Result<Running> {
+     if let Err(d) = models_ready() {
+         return Err(io::Error::new(io::ErrorKind::NotFound, format!("no models in {} yet: run voice-models.ps1 (the voice installer does)", d.display())));
+     }
+-    launch_logged(command(dir, mic), log, job).map(|(child, _)| child)
++    let job = Job::new()?;
++    let (child, _) = launch_logged(command(dir, mic), log, &job)?;
++    Ok(Running { child, job })
+ }
+ 
+ /// The sidecar's command: the bundle's interpreter on `capri-voice`, no console window. `mic`
+@@ -199,7 +212,7 @@ fn launch(c: &mut Command, job: &Job) -> io::Result<Child> {
+ /// the mic its last start was given.
+ #[derive(Default)]
+ struct Supervisor {
+-    child: Option<(Child, Instant)>,
++    child: Option<(Running, Instant)>,
+     wait: Duration,
+     next_at: Option<Instant>,
+     starts: u32,
+@@ -209,12 +222,11 @@ struct Supervisor {
+ impl Supervisor {
+     /// One look: start it if wanted and due (on `mic`), stop it if not wanted, note an exit. A new
+     /// mic while it runs, or waits to start again, starts it on that one now, with no wait.
+-    fn step(&mut self, want: bool, mic: &str, now: Instant, start: &mut dyn FnMut(&str) -> io::Result<Child>) {
++    fn step(&mut self, want: bool, mic: &str, now: Instant, start: &mut dyn FnMut(&str) -> io::Result<Running>) {
+         if want && mic != self.mic && (self.child.is_some() || self.next_at.is_some()) {
+             let to = if mic.is_empty() { "Windows' default".to_string() } else { format!("\"{mic}\"") };
+-            if let Some((mut c, _)) = self.child.take() {
+-                c.kill().ok();
+-                c.wait().ok();
++            if let Some((c, _)) = self.child.take() {
++                c.stop();
+                 elog!("synaps-avatar: voice: sidecar stopped (his mic is now {to}); starting it again on that one");
+             } else {
+                 elog!("synaps-avatar: voice: his mic is now {to}: the sidecar starts on that one now, not after its wait");
+@@ -222,17 +234,17 @@ impl Supervisor {
+             self.wait = Duration::ZERO;
+             self.next_at = None;
+         }
+-        if let Some((c, t0)) = &mut self.child {
+-            if !want {
+-                c.kill().ok();
+-                c.wait().ok();
++        if !want {
++            if let Some((c, _)) = self.child.take() {
++                c.stop();
+                 elog!("synaps-avatar: voice: sidecar stopped (voice off)");
+-                self.child = None;
+-                self.wait = Duration::ZERO;
+-                self.next_at = None;
+-                return;
+             }
+-            match c.try_wait() {
++            self.wait = Duration::ZERO;
++            self.next_at = None;
++            return;
++        }
++        if let Some((c, t0)) = &mut self.child {
++            match c.child.try_wait() {
+                 Ok(None) => return,
+                 Ok(Some(st)) => {
+                     let ran = now.saturating_duration_since(*t0);
+@@ -248,14 +260,14 @@ impl Supervisor {
+             self.next_at = Some(now + self.wait);
+             return;
+         }
+-        if !want || self.next_at.is_some_and(|t| now < t) {
++        if self.next_at.is_some_and(|t| now < t) {
+             return;
+         }
+         mic.clone_into(&mut self.mic);
+         match start(mic) {
+             Ok(c) => {
+                 self.starts += 1;
+-                elog!("synaps-avatar: voice: sidecar started (pid {}, start {})", c.id(), self.starts);
++                elog!("synaps-avatar: voice: sidecar started (pid {}, start {})", c.child.id(), self.starts);
+                 self.child = Some((c, now));
+             }
+             Err(e) => {
+@@ -351,9 +363,8 @@ mod tests {
+     /// Exits are started again after the backoff; voice off stops it.
+     #[test]
+     fn the_supervisor_restarts_and_stops() {
+-        let job = Job::new().unwrap();
+         let mut sup = Supervisor::default();
+-        let mut quick = |_: &str| launch(Command::new("cmd").args(["/c", "exit 3"]), &job);
++        let mut quick = |_: &str| test_sidecar(Command::new("cmd").args(["/c", "exit 3"]));
+         let t0 = Instant::now();
+         sup.step(true, "", t0, &mut quick);
+         assert_eq!(sup.starts, 1);
+@@ -370,7 +381,7 @@ mod tests {
+         sup.step(true, "", t0 + Duration::from_millis(1100), &mut quick);
+         assert_eq!(sup.starts, 2, "again after it");
+         // Voice off: a running one is killed; nothing starts while off.
+-        let mut long = |_: &str| launch(Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()), &job);
++        let mut long = |_: &str| test_sidecar(Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()));
+         let mut sup = Supervisor::default();
+         sup.step(true, "", t0, &mut long);
+         assert!(sup.child.is_some());
+@@ -385,11 +396,10 @@ mod tests {
+     /// and voice off starts nothing.
+     #[test]
+     fn a_new_mic_starts_the_sidecar_again_on_it() {
+-        let job = Job::new().unwrap();
+         let given = std::cell::RefCell::new(Vec::<String>::new());
+         let mut long = |mic: &str| {
+             given.borrow_mut().push(mic.to_string());
+-            launch(Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()), &job)
++            test_sidecar(Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()))
+         };
+         let (usb, bt) = ("Microphone (USB Audio Device Pro)", "Headset Microphone (WH-1000XM4 Hands-Free)");
+         let t0 = Instant::now();
+@@ -409,7 +419,7 @@ mod tests {
+ 
+         // A start that failed waits (1 s); a new mic is tried at once, the same one waits on.
+         let tried = std::cell::RefCell::new(Vec::<String>::new());
+-        let mut fail = |mic: &str| -> io::Result<Child> {
++        let mut fail = |mic: &str| -> io::Result<Running> {
+             tried.borrow_mut().push(mic.to_string());
+             Err(io::Error::other("no models yet"))
+         };
+@@ -424,4 +434,10 @@ mod tests {
+         sup.step(true, bt, t0 + Duration::from_millis(1100), &mut fail);
+         assert_eq!(tried.borrow().len(), 3);
+     }
++
++    fn test_sidecar(command: &mut Command) -> io::Result<Running> {
++        let job = Job::new()?;
++        let child = launch(command.creation_flags(CREATE_NO_WINDOW), &job)?;
++        Ok(Running { child, job })
++    }
+ }
+diff --git a/src/view.rs b/src/view.rs
+index 0ed2bc68f57caa666501848ef71651064f8c1ecf..c45526c907e1e9aa626a0790f8f756fefbb6b9f9 100644
+--- a/src/view.rs
++++ b/src/view.rs
+@@ -295,6 +295,8 @@ struct Bubble {
+     /// The reply as written (markdown), for the reader.
+     raw: String,
+     collapsed: bool,
++    /// A screen comment opens the chat when clicked.
++    commentary: bool,
+     /// A session reply: it collapses to the chip instead of vanishing, and the mood is the
+     /// session's business.
+     stream: bool,
+@@ -2878,7 +2880,7 @@ impl Avatar {
+     pub(super) fn face(&mut self, right: bool, why: &'static str, now: Instant, snap: bool) {
+         // Her cold shoulder holds her back to him through every turn she makes on her own
+         // (moves face their way; a drag or a fling is his).
+-        let right = match self.cold_away() {
++        let right = match self.cold_away(now) {
+             Some(away) if matches!(why, "look" | "arrive" | "needs_you" | "cold") => away,
+             _ => right,
+         };
+@@ -3370,7 +3372,7 @@ impl Avatar {
+         }
+         // Sulking (and her cold shoulder after it): the pack's sulk word, not ONLINE.
+         if self.mood == Mood::Idle
+-            && self.brain.as_ref().is_some_and(|h| h.sulky())
++            && self.brain.as_ref().is_some_and(|h| h.sulky(Instant::now()))
+             && let Some(ss) = &self.pack.behaviour.brain.sulk_status
+         {
+             return Status {
+@@ -3720,7 +3722,11 @@ impl Avatar {
+         self.sync_shadow();
+         self.sync_pointer_watch();
+         self.tray_sync();
+-        if self.os.fx_take_dirty() {
++        let sulk_changed = self.brain.as_mut().is_some_and(|h| h.sulk_status_changed(now));
++        if sulk_changed {
++            self.line_push(cx);
++        }
++        if self.os.fx_take_dirty() || sulk_changed {
+             cx.notify();
+         }
+         self.ticker.set(self.next_deadline());
+@@ -4337,6 +4343,18 @@ impl Avatar {
+                 self.say(text, now);
+                 "ok".into()
+             }
++            Command::SpeakNotice(text) => self.voice_notice(text),
++            Command::Comment(text) => {
++                if self.line.is_some() {
++                    "ok skipped".into()
++                } else {
++                    self.say(text, now);
++                    if let Some(b) = &mut self.bubble {
++                        b.commentary = true;
++                    }
++                    "ok".into()
++                }
++            }
+             Command::Pos(x, y, instant) => {
+                 let o = Self::clamp(&self.os, &self.layout, (x - self.layout.ground_x, y - self.layout.ground_y));
+                 let (dx, dy) = (o.0 - self.origin.0, o.1 - self.origin.1);
+@@ -4647,6 +4665,7 @@ impl Avatar {
+             page: None,
+             raw,
+             collapsed: false,
++            commentary: false,
+             stream: false,
+             more: false,
+             fit: bubblefit::Grow::default(),
+@@ -5335,6 +5354,7 @@ impl Avatar {
+                 page: None,
+                 raw: String::new(),
+                 collapsed: !b.busy,
++                commentary: false,
+                 stream: true,
+                 more: b.busy,
+                 fit: bubblefit::Grow::default(),
+@@ -9157,6 +9177,7 @@ impl Avatar {
+                 panel = panel.child(div().absolute().bottom(px(PAD_B + 2.0)).right(px(PAD_R - 4.0)).h(px(LINE_H - 4.0)).flex().items_center().child(collapse_btn(cx)));
+             }
+             if mode == PanelMode::Reply {
++                let comment = self.bubble.as_ref().filter(|b| b.commentary && !stub).map(|b| b.serial);
+                 panel = panel
+                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                         let dy = f32::from(ev.delta.pixel_delta(px(LINE_H)).y);
+@@ -9171,14 +9192,24 @@ impl Avatar {
+                     }))
+                     .on_mouse_down(
+                         MouseButton::Left,
+-                        cx.listener(|this, _: &MouseDownEvent, _, cx| {
++                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                             cx.stop_propagation();
+-                            if this.skip_typing(Instant::now()) {
++                            if comment.is_none() && this.skip_typing(Instant::now()) {
+                                 cx.notify();
+                                 this.schedule(cx);
+                             }
+                         }),
+-                    );
++                    )
++                    .when_some(comment, |p, serial| {
++                        p.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
++                            cx.stop_propagation();
++                            if this.line.is_none() && this.bubble.as_ref().is_some_and(|b| b.serial == serial && !b.collapsed) {
++                                this.brain_touch(crate::brain::Touch::Typing);
++                                let result = this.open_line(cx);
++                                elog!("synaps-avatar: comment clicked: {result}");
++                            }
++                        }))
++                    });
+             }
+             if matches!(mode, PanelMode::Input { .. } | PanelMode::Probe) {
+                 panel = panel
+@@ -10051,6 +10082,7 @@ mod bubble_layout_tests {
+             page: None,
+             raw: raw.to_string(),
+             collapsed: false,
++            commentary: false,
+             stream: true,
+             more: false,
+             fit: Grow::default(),
+diff --git a/src/voice.rs b/src/voice.rs
+index c5bd33e2789cfb28a0886b6064e716cb9495d3f5..105514b4211eafc6f65dc33103057ca17887001f 100644
+--- a/src/voice.rs
++++ b/src/voice.rs
+@@ -4,6 +4,11 @@
+ //! aloud, about 60 words at most), and whose turn is spoken (his spoken turns; her replies to
+ //! what arrives on its own). The audio itself lives in the `capri-voice` sidecar.
+ 
++/// The Windows trial selects the Russian wake detector with its existing speech language.
++pub(crate) fn russian_wake() -> bool {
++    cfg!(windows) && std::env::var("CAPRI_TRIAL_STT").as_deref() == Ok("ru")
++}
++
+ /// Sent ahead of a spoken message (per turn, so the system prompt and its cache stay put).
+ /// Short, so the echo (cut at 200 chars) still holds his words.
+ pub const HINT: &str = "[voice: spoken; read aloud. 1-2 short sentences, ~40 words; code, paths, URLs only after a line ---]";
+diff --git a/src/voiceview.rs b/src/voiceview.rs
+index 825926fe10a3c465d465f4026a8e03fce8e4742e..e282bb827ae46aabd1995ddab6aba4db05d98385 100644
+--- a/src/voiceview.rs
++++ b/src/voiceview.rs
+@@ -15,6 +15,8 @@ const UP_DEBOUNCE: Duration = Duration::from_millis(60);
+ const RESTORE_MS: u64 = 800;
+ /// With voice on, a missing sidecar is looked for again this often (connecting opens no mic).
+ const RECONNECT: Duration = Duration::from_secs(10);
++/// Spoken local notices have no Synaps turn.
++const VOICE_NOTICE_BIT: u64 = 1 << 63;
+ /// Where connecting runs on a thread: after a failed one, the next waits this long (a stale
+ /// endpoint costs ~2 s of a thread each time; the wake word asks every tick).
+ const CONNECT_AGAIN: Duration = Duration::from_secs(2);
+@@ -75,6 +77,8 @@ pub(super) struct Wake {
+     open: Option<Instant>,
+     /// "Hey Capri" was heard and checked: his turn is being taken (one turn: `wake_handsfree = false`).
+     turn: bool,
++    /// The current turn started when her spoken reply finished.
++    followup: bool,
+     /// Why it is closed for now (her tag says so), and when to ask again.
+     paused: Option<String>,
+     retry_at: Option<Instant>,
+@@ -146,6 +150,8 @@ pub(super) struct VoiceState {
+     hf_pending: bool,
+     /// The spoken turn, and what of it is said.
+     turn: Option<u64>,
++    notice_seq: u64,
++    notice_playing: Option<u64>,
+     /// It arrived on its own (not his): what keeps her quiet is checked all along.
+     unprompted: bool,
+     /// The turn before it, still playing (an unprompted turn waits behind it), and how many of
+@@ -211,13 +217,17 @@ impl Avatar {
+         self.voice.cfg.enabled
+     }
+ 
++    fn voice_wake_enabled(&self) -> bool {
++        self.voice_on() && (voice::russian_wake() || self.voice.cfg.wake_word)
++    }
++
+     /// The wake word's mic stream is open, idle (her tag's dot becomes a mic: the always-on mic stays visible).
+     pub(super) fn voice_wake_idle(&self) -> bool {
+         self.voice.wake.open.is_some()
+     }
+ 
+     pub(super) fn voice_speaking(&self) -> bool {
+-        self.voice.turn.is_some() && (self.voice.said.left() > 0 || self.voice.prev_left > 0)
++        self.voice.notice_playing.is_some() || (self.voice.turn.is_some() && (self.voice.said.left() > 0 || self.voice.prev_left > 0))
+     }
+ 
+     pub(super) fn voice_listening(&self) -> bool {
+@@ -273,6 +283,9 @@ impl Avatar {
+ 
+     /// A connect's answer: the link set up (true), or the miss logged once.
+     fn voice_linked(&mut self, path: String, s: std::io::Result<crate::platform::VoiceLink>, cx: &mut Context<Self>) -> bool {
++        if !self.voice_on() {
++            return false;
++        }
+         let s = match s {
+             Ok(s) => s,
+             Err(e) => {
+@@ -318,6 +331,16 @@ impl Avatar {
+     /// With voice on, the sidecar is kept connected (at start, and after it went away), so a
+     /// reply to an event can be heard before he ever pressed the talk key.
+     pub(super) fn voice_keepalive(&mut self, now: Instant, cx: &mut Context<Self>) {
++        if !self.voice_on() && self.voice.link.is_some() {
++            self.voice_cancel(cx);
++            self.voice_send(serde_json::json!({ "op": "listen-cancel" }));
++            self.voice_send(serde_json::json!({ "op": "hush" }));
++            self.voice_send(serde_json::json!({ "op": "media-release" }));
++            self.voice_gone(self.voice.generation, cx);
++            self.voice.generation += 1;
++            self.voice.retry_at = None;
++            self.voice.connect_after = None;
++        }
+         // Windows: she runs the sidecar while voice is on, on his microphone as her running
+         // settings have it (Linux: systemd does; nothing here).
+         crate::platform::voice_sidecar(self.voice_on(), &self.voice.cfg.mic);
+@@ -344,7 +367,7 @@ impl Avatar {
+                 c.vocab_dropped.join(", ")
+             );
+         }
+-        let cfg = serde_json::json!({ "op": "config", "stt_model": c.stt_model, "voice": c.voice, "speed": c.speed, "pace": c.pace, "flow": c.flow, "duck_ignore": ignore, "vocab": c.vocab });
++        let cfg = serde_json::json!({ "op": "config", "stt_model": c.stt_model, "voice": c.voice, "speed": c.speed, "pace": c.pace, "flow": c.flow, "duck_ignore": ignore, "vocab": c.vocab, "wake_word": self.voice_wake_enabled() });
+         self.voice_send(cfg);
+         // New settings take a fresh wake stream (a new sensitivity; the word back on after a lost one).
+         let w = &mut self.voice.wake;
+@@ -378,7 +401,12 @@ impl Avatar {
+         self.voice.transcribing = false;
+         self.voice.wake = Wake::default();
+         self.voice_stop_speech();
+-        self.hint = Some(("VOICE OFF · SIDECAR GONE".into(), Instant::now() + Duration::from_secs(4)));
++        if self.voice_on() {
++            self.hint = Some(("VOICE OFF · SIDECAR GONE".into(), Instant::now() + Duration::from_secs(4)));
++        } else {
++            self.voice.pending = false;
++            self.voice.hf_pending = false;
++        }
+         self.voice_changed(cx);
+     }
+ 
+@@ -529,7 +557,7 @@ impl Avatar {
+     /// closed; a secret on screen or her hidden closes it (and its turn) at once.
+     fn voice_wake_tick(&mut self, cx: &mut Context<Self>) {
+         let now = Instant::now();
+-        let want = self.voice.cfg.wake_word && self.voice_on();
++        let want = self.voice_wake_enabled();
+         let block = if want { self.voice_mic_refusal(true).map(|b| b.replace("NO MIC", "WAKE PAUSED")) } else { None };
+         let w = &mut self.voice.wake;
+         if w.asked.is_some_and(|a| now - a >= WAKE_RETRY) {
+@@ -547,21 +575,30 @@ impl Avatar {
+             self.voice_changed(cx);
+         }
+         let w = &self.voice.wake;
+-        if !want || block.is_some() || w.lost || w.open.is_some() || w.asked.is_some() || w.retry_at.is_some_and(|t| now < t) || self.voice_other_mic() {
++        if !want || block.is_some() || w.lost || w.open.is_some() || w.asked.is_some()
++            || w.retry_at.is_some_and(|t| now < t) || self.voice_other_mic()
++            || (voice::russian_wake() && self.voice.transcribing)
++        {
+             return;
+         }
+         if !self.voice_connect(cx) {
+             return;
+         }
++        self.voice_ask_wake(now, false);
++    }
++
++    fn voice_ask_wake(&mut self, now: Instant, followup: bool) {
+         let c = &self.voice.cfg;
+         let sens = (f64::from(c.wake_sensitivity) * 100.0).round() / 100.0;
+         // "Hey Capri" goes on as a hands-free conversation (its request the first turn), unless he said no.
+-        let hf = c.wake_handsfree && c.handsfree;
++        let hf = c.wake_handsfree && c.handsfree && !voice::russian_wake();
+         let max_s = if c.handsfree_max == 0 { 86_400 } else { c.handsfree_max * 60 };
+         let msg = serde_json::json!({ "op": "listen-start", "mode": "wake", "sensitivity": sens, "silence_s": c.silence_s, "echo": c.echo,
+-                                      "handsfree": hf, "max_s": max_s });
++                                      "handsfree": hf, "max_s": max_s, "followup": followup });
+         self.voice_send(msg);
+-        self.voice.wake.asked = Some(now);
++        if self.voice.wake.open.is_none() {
++            self.voice.wake.asked = Some(now);
++        }
+         self.voice.wake.retry_at = None;
+     }
+ 
+@@ -570,6 +607,7 @@ impl Avatar {
+         let w = &mut self.voice.wake;
+         w.open = None;
+         w.asked = None;
++        w.followup = false;
+         if std::mem::take(&mut w.turn) {
+             self.voice.mic = None;
+             self.voice.level = 0.0;
+@@ -889,6 +927,7 @@ impl Avatar {
+     /// She stops (hushed, his voice over hers, the sidecar gone): what she was saying is cut,
+     /// so it is not heard whole and stays unread (as is the turn waiting behind her).
+     fn voice_stop_speech(&mut self) {
++        self.voice.notice_playing = None;
+         let was = self.voice.turn.is_some();
+         if let Some(id) = self.voice.turn.filter(|_| self.voice.said.sent > 0) {
+             elog!("synaps-avatar: voice: turn {id} cut ({} of {} said): stays unread", self.voice.said.ended, self.voice.said.sent);
+@@ -915,11 +954,20 @@ impl Avatar {
+     // ---- the sidecar's events -------------------------------------------------------------
+ 
+     fn voice_event(&mut self, generation: u64, v: serde_json::Value, cx: &mut Context<Self>) {
+-        if generation != self.voice.generation {
++        if generation != self.voice.generation || !self.voice_on() {
+             return;
+         }
+         let now = Instant::now();
+         let ev = v.get("ev").and_then(|e| e.as_str()).unwrap_or("");
++        if let Some(id) = v.get("id").and_then(|x| x.as_u64()).filter(|id| id & VOICE_NOTICE_BIT != 0) {
++            match ev {
++                "say-start" => self.voice.notice_playing = Some(id),
++                "say-end" | "say-skipped" if self.voice.notice_playing == Some(id) => self.voice.notice_playing = None,
++                _ => return,
++            }
++            self.voice_changed(cx);
++            return;
++        }
+         match ev {
+             "mic-open" if v.get("mode").and_then(|m| m.as_str()) == Some("wake") => {
+                 let w = &mut self.voice.wake;
+@@ -951,6 +999,7 @@ impl Avatar {
+                     return;
+                 }
+                 let hf = v.get("handsfree").and_then(|x| x.as_bool()) == Some(true);
++                w.followup = v.get("followup").and_then(|x| x.as_bool()) == Some(true);
+                 if hf {
+                     w.open = None;
+                     w.asked = None;
+@@ -980,8 +1029,11 @@ impl Avatar {
+                         self.voice_hf_end("HANDS-FREE OFF", cx);
+                         return;
+                     }
++                } else if self.voice.wake.followup {
++                    elog!("synaps-avatar: voice: listening for a follow-up after playback");
+                 } else {
+-                    elog!("synaps-avatar: voice: wake word: \"hey capri\"");
++                    let phrase = if voice::russian_wake() { "Эй, Капри" } else { "hey capri" };
++                    elog!("synaps-avatar: voice: wake word: {phrase}");
+                 }
+                 self.voice_changed(cx);
+             }
+@@ -1168,6 +1220,13 @@ impl Avatar {
+             "heard" => {
+                 self.voice.transcribing = false;
+                 self.voice.wake.turn = false;
++                self.voice.wake.followup = false;
++                if voice::russian_wake() && v.get("mode").and_then(|m| m.as_str()) == Some("wake")
++                    && (!self.voice_wake_enabled() || self.voice_mic_refusal(true).is_some())
++                {
++                    self.voice_changed(cx);
++                    return;
++                }
+                 self.voice.heard_at = Some(now);
+                 let text = v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+                 if let Some(ms) = v.get("ms").and_then(|m| m.as_object()) {
+@@ -1378,6 +1437,20 @@ impl Avatar {
+         .why()
+     }
+ 
++    pub(super) fn voice_notice(&mut self, text: String) -> String {
++        if self.voice_unprompted_quiet().is_some() {
++            return "ok quiet".into();
++        }
++        let text = Speech::unprompted().feed(&text, true).join(" ");
++        if text.is_empty() {
++            return "ok quiet".into();
++        }
++        self.voice.notice_seq += 1;
++        let id = VOICE_NOTICE_BIT | self.voice.notice_seq;
++        self.voice_send(serde_json::json!({ "op": "say", "id": id, "text": text, "unprompted": true }));
++        "ok queued".into()
++    }
++
+     /// An approval or a secret is on screen (never by voice: no mic, no speech).
+     fn voice_prompt_up(&self) -> bool {
+         self.prompt_ui.is_some() || self.input.as_ref().is_some_and(|i| i.secret.is_some())
+@@ -1411,7 +1484,7 @@ impl Avatar {
+             } else if origin == voice::Origin::Quiet && !b.trigger.is_empty() && b.trigger != "compaction" {
+                 elog!("synaps-avatar: voice: trigger {:?} is unknown here: its reply stays silent", b.trigger);
+             }
+-            let spoken = (his && self.voice.link.is_some()) || (unprompted && quiet.is_none());
++            let spoken = (his && self.voice_on() && self.voice.link.is_some()) || (unprompted && quiet.is_none());
+             // His new turn stops her. An unprompted one that will be heard waits behind her last
+             // sentences instead (events queued while she talked start the moment her text ends);
+             // at most one waits: a newer one replaces it (that one stays text).
+@@ -1496,6 +1569,22 @@ impl Avatar {
+     /// Her last word: other audio comes back, the bubble gets the whole reply. Heard whole
+     /// (every sentence said to its end, nothing of it left unsaid), the reply is read.
+     fn voice_finish(&mut self) {
++        // Complete audio is the signal, including replies whose text went on past the spoken excerpt.
++        let followup = voice::russian_wake()
++            && self.voice_wake_enabled()
++            && self.voice.link.is_some()
++            && self.voice.turn.is_some()
++            && self.voice.said.heard(false)
++            && !self.voice.unprompted
++            && !self.voice.orphan
++            && !self.voice.busy
++            && !self.voice.pending
++            && self.voice.notice_playing.is_none()
++            && !self.voice.wake.turn
++            && self.voice.wake.paused.is_none()
++            && !self.voice.wake.lost
++            && !self.voice_other_mic()
++            && self.voice_mic_refusal(true).is_none();
+         if let Some(id) = self.voice.turn {
+             let said = self.voice.said;
+             if said.heard(self.voice.speech.partial()) {
+@@ -1519,6 +1608,9 @@ impl Avatar {
+             h.quiet_since = Instant::now();
+         }
+         self.voice_caption_done();
++        if followup {
++            self.voice_ask_wake(Instant::now(), true);
++        }
+     }
+ 
+     /// A spoken reply he heard whole: read, as if he had seen it (no strip, no "N NEW"; one
+@@ -1596,7 +1688,7 @@ impl Avatar {
+         if let Some(t) = [timer, self.voice.mic_check_at].into_iter().flatten().min() {
+             return Some(t);
+         }
+-        let wake = wake_deadline(self.voice.wake.retry_at, now).filter(|_| self.voice.cfg.wake_word && self.voice_on());
++        let wake = wake_deadline(self.voice.wake.retry_at, now).filter(|_| self.voice_wake_enabled());
+         [self.voice.retry_at.filter(|_| self.voice_on() && self.voice.link.is_none()), wake].into_iter().flatten().min()
+     }
+ 
+@@ -1628,7 +1720,7 @@ impl Avatar {
+         if self.voice.transcribing {
+             return Some(st("HEARD · …".into(), "heard", false, "dots", Plate::Arrow));
+         }
+-        if let Some(p) = self.voice.wake.paused.as_ref().filter(|_| self.voice.cfg.wake_word && !self.voice_speaking()) {
++        if let Some(p) = self.voice.wake.paused.as_ref().filter(|_| self.voice_wake_enabled() && !self.voice_speaking()) {
+             return Some(st(p.clone(), "paused", false, "ring", Plate::Square));
+         }
+         if self.voice_speaking() {
+@@ -1667,14 +1759,14 @@ impl Avatar {
+             "shape": self.voice_shape(Instant::now()), "held": self.voice.held, "repeats_ignored": self.voice.repeats,
+             "mic": {
+                 "open": self.voice.mic.is_some() || self.voice.wake.open.is_some(),
+-                "mode": if self.voice.hf.is_some() { "handsfree" } else if self.voice.toggle.is_some() { "toggle" } else if self.voice.wake.turn { "wake-turn" } else if self.voice_listening() { "ptt" } else if self.voice.wake.open.is_some() { "wake" } else { "" },
++                "mode": if self.voice.hf.is_some() { "handsfree" } else if self.voice.toggle.is_some() { "toggle" } else if self.voice.wake.followup { "followup" } else if self.voice.wake.turn { "wake-turn" } else if self.voice_listening() { "ptt" } else if self.voice.wake.open.is_some() { "wake" } else { "" },
+                 "since_ms": self.voice.mic.or(self.voice.wake.open).map(|m| m.elapsed().as_millis() as u64),
+             },
+             "toggle": self.voice.toggle.map(|t| serde_json::json!({ "hearing": t.hearing, "opened_line": t.opened_line, "ms": t.at.elapsed().as_millis() as u64 })),
+             "hint": self.hint.as_ref().filter(|h| h.1 > Instant::now()).map(|h| h.0.clone()),
+             "handsfree": self.voice.hf.map(|h| serde_json::json!({ "ms": h.since.elapsed().as_millis() as u64, "quiet_ms": h.quiet_since.elapsed().as_millis() as u64, "hearing": h.hearing, "left_s": self.voice_hf_left(), "wake": h.wake })),
+             "busy": self.voice.busy,
+-            "wake": { "on": self.voice.cfg.wake_word, "sensitivity": self.voice.cfg.wake_sensitivity, "handsfree": self.voice.cfg.wake_handsfree, "open": self.voice.wake.open.is_some(),
++            "wake": { "on": self.voice_wake_enabled(), "sensitivity": self.voice.cfg.wake_sensitivity, "handsfree": self.voice.cfg.wake_handsfree && !voice::russian_wake(), "open": self.voice.wake.open.is_some(),
+                       "asked": self.voice.wake.asked.is_some(), "turn": self.voice.wake.turn, "paused": self.voice.wake.paused, "lost": self.voice.wake.lost,
+                       "named_mic": self.voice.wake.named_mic },
+             "toggle_lock": self.voice.toggle_lock, "toggles_ignored": self.voice.toggles_ignored, "silence_s": self.voice.cfg.silence_s,
+diff --git a/tools/capri-voice b/tools/capri-voice
+index 7e48f3f7fb359bd1739e8c4d26122afffe7d9e65..ff66168b5f8315f0519ccd406c5c5531cc8e773f 100755
+--- a/tools/capri-voice
++++ b/tools/capri-voice
+@@ -30,8 +30,8 @@ every OS-facing part there is that module's, next to this file):
+                                        its end; "cut":true: its player ended early, or the Gate trimmed it to the cap; "error": no audio. A hushed,
+                                        dropped or skipped sentence gets none: the avatar counts a turn heard whole, and read,
+                                        only from whole say-ends of all its sentences)
+-  {"op":"say",...,"unprompted":true}   (a reply he didn't ask for)  {"ev":"say-skipped","id","why"} (Gate: any turn
+-                                       is skipped locked or in a call; unprompted ones also on DND, budget, cap, too late)
++  {"op":"say",...,"unprompted":true}   (a reply he didn't ask for)  {"ev":"say-skipped","id","why"} (Gate: lock,
++                                       call, or for unprompted speech DND, budget, cap, too late)
+   {"op":"drop","id":n}                 (that turn's sentences go; the one playing stops)
+   {"op":"hush"}                        {"ev":"hushed"}
+   {"op":"media-hold","mode":"pause|duck|off"}   {"op":"media-release"}
+@@ -59,6 +59,7 @@ import collections, json, math, os, re, select, shutil, signal, socket, subproce
+ import numpy as np
+ 
+ WIN = sys.platform == 'win32'   # Windows: capri_voice_win (bottom of this file); Linux never loads it
++RU_WAKE = WIN and os.environ.get('CAPRI_TRIAL_STT') == 'ru'
+ HOME = os.path.expanduser('~')
+ if WIN:
+     _LOCAL = os.path.join(os.environ.get('LOCALAPPDATA') or HOME, 'capri-voice')
+@@ -130,7 +131,25 @@ TAGS = re.compile(r'\[[^\]]*\]|\([^)]*\)|(?<![\w*+\-/=^%])\*[A-Za-z]+(?: [A-Za-z
+ class Stt:
+     def __init__(self, name):
+         from pywhispercpp.model import Model
++        self.trial_russian = os.environ.get('CAPRI_TRIAL_STT') == 'ru'
++        self.turbo_cuda = None
++        self.turbo = False
+         path = STT_FILES.get(name, STT_FILES['small.en'])
++        if self.trial_russian:
++            from pathlib import Path
++            root = Path(__file__).resolve().parents[2]
++            if str(root) not in sys.path:
++                sys.path.insert(0, str(root))
++            from russian_audio import CudaWhisper, RUNTIME, preferences
++            turbo = 'ggml-large-v3-turbo-q5_0.bin'
++            recognition = preferences()[1]
++            self.turbo = recognition in ('turbo', 'turbo-cuda') and (Path(MODELS) / turbo).is_file()
++            path = turbo if self.turbo else 'ggml-small-q5_1.bin'
++            if self.turbo and recognition == 'turbo-cuda':
++                try:
++                    self.turbo_cuda = CudaWhisper(RUNTIME / 'whisper-cuda', Path(MODELS) / turbo, THREADS)
++                except (OSError, StopIteration) as error:
++                    log(f'stt: no CUDA service ({type(error).__name__}); using the CPU')
+         path = path if os.path.isabs(path) else f'{MODELS}/{path}'
+         t = now_ms()
+         self.name = name
+@@ -138,6 +157,8 @@ class Stt:
+         self.m = Model(path, n_threads=THREADS, print_progress=False, print_realtime=False, redirect_whispercpp_logs_to=None)
+         self.conf = None
+         log(f'stt {name} loaded in {now_ms() - t:.0f} ms ({os.path.basename(path)}, {THREADS} threads, CPU)')
++        if self.turbo_cuda:
++            log('stt: Whisper Turbo on CUDA, with CPU fallback')
+ 
+     def __call__(self, pcm, speech_ms=None, prompt=..., floor=512, tokens=None):
+         # The encoder window cut to the utterance (+1 s), not Whisper's fixed 30 s, but never under
+@@ -147,10 +168,24 @@ class Stt:
+         prompt = self.prompt if prompt is ... else prompt   # ...: the recognition prompt; None: none
+         dur = len(pcm) / MIC_RATE
+         ctx = max(floor, min(1500, int(np.ceil((dur + 1.0) * 50 / 64) * 64)))
+-        segs = self.m.transcribe(pcm, initial_prompt=prompt or '', no_context=True, single_segment=True, audio_ctx=ctx, temperature=0.0,
+-                                 temperature_inc=0.0, max_tokens=tokens or int(16 + 12 * dur))
+-        text = ' '.join(s.text for s in segs).strip()
+-        self.conf = self._conf()
++        text = None
++        if self.turbo_cuda:
++            try:
++                text = self.turbo_cuda.transcribe(pcm)
++                self.conf = None
++            except (OSError, subprocess.SubprocessError) as error:
++                log(f'stt: CUDA stopped responding ({type(error).__name__}); using the CPU')
++                self.turbo_cuda.close()
++                self.turbo_cuda = None
++        if text is None:
++            if self.trial_russian:
++                segs = self.m.transcribe(pcm, language='ru', translate=False, no_context=True,
++                                         audio_ctx=ctx if self.turbo else 0)
++            else:
++                segs = self.m.transcribe(pcm, initial_prompt=prompt or '', no_context=True, single_segment=True, audio_ctx=ctx, temperature=0.0,
++                                         temperature_inc=0.0, max_tokens=tokens or int(16 + 12 * dur))
++            text = ' '.join(s.text for s in segs).strip()
++            self.conf = self._conf()
+         text = TAGS.sub('', text).strip()     # [Music], (coughs), *cough*
+         out = unloop(text)
+         if len(out.split()) < len(text.split()):
+@@ -218,6 +253,7 @@ WAKE_VERIFY_N, WAKE_VERIFY_S, WAKE_PAUSE_S = 12, 600.0, 600.0   # 12 Whisper che
+ if TEST and os.environ.get('CAPRI_VOICE_TEST_WAKE_CHECKS'):
+     WAKE_VERIFY_N = int(os.environ['CAPRI_VOICE_TEST_WAKE_CHECKS'])   # tests only: a long e2e run makes more than 12
+ WAKE_WAIT_S, WAKE_TURN_S = 5.0, 30.0               # after the phrase: speech within 5 s; a turn is sent at 30 s
++FOLLOWUP_ARM_S = 1.5                              # expire a reply's handoff if the mic cannot take it promptly
+ WAKE_SECOND_S = 10.0                               # a rejected candidate's second look: his turn, at most this long
+ WAKE_SECOND = os.environ.get('CAPRI_VOICE_WAKE_SECOND', '1') == '1'
+ WAKE_HEY = {'hey', 'hay', 'hi', 'hei', 'hej', 'heh', 'hai', 'he', 'eh', 'ay', 'a', 'hello', 'hallo', 'halle', 'haley', 'hailey', 'heli'}
+@@ -698,7 +734,7 @@ def speech_span(probs, mode='hold'):
+ def unloop(text):
+     """A decode loop ("no, no, no, no, ...") kept once: a run of 4+ of the same word."""
+     w = text.split()
+-    key = lambda x: re.sub(r'[^a-z0-9]', '', x.lower())
++    key = lambda x: ''.join(c for c in x.casefold() if c.isalnum())
+     out, i = [], 0
+     while i < len(w):
+         j = i
+@@ -741,13 +777,13 @@ def junk(text, speech_ms, vocab=None):
+     """Why a transcript is junk Whisper made from near-silence or a clipped sound, or None. `vocab`: the
+     recognition prompt's words (vocab_words; default: VOCAB's)."""
+     t = text.lower()
+-    letters = re.sub(r'[^a-z]', '', t)
+-    words = re.findall(r"[a-z0-9']+", t)
++    letters = ''.join(c for c in t if c.isalpha())
++    words = re.findall(r"[^\W_]+(?:'[^\W_]+)*", t)
+     if not letters:
+         return 'no letters'
+-    if len(letters) <= 2 and letters not in SHORT_OK:
++    if len(letters) <= 2 and letters not in SHORT_OK and letters not in {'\u0434\u0430', '\u043D\u0443', '\u043E\u043A'}:
+         return 'too short'
+-    if len(words) == 1 and not re.search('[aeiouy]', words[0]):
++    if len(words) == 1 and not re.search('[aeiouy\u0430\u0435\u0451\u0438\u043E\u0443\u044B\u044D\u044E\u044F]', words[0]):
+         return 'not a word'
+     whole = ' '.join(words)
+     if whole in JUNK_ALWAYS or (whole in JUNK_SHORT and speech_ms < JUNK_SHORT_MS) or (whole in JUNK_BYE and speech_ms < JUNK_BYE_MS):
+@@ -818,6 +854,9 @@ class Tts:
+         self._shift_off = False      # logged once: no flow graph and no rubberband, so no @ shift
+         log(f'tts kokoro loaded in {now_ms() - t:.0f} ms ({model}, CPU; flow {"on" if self.flow else "off"}, '
+             f'pitch {"rubberband" if self.rubberband else "in-model"})')
++        if os.environ.get('CAPRI_TRIAL_NATIVE_SYNAPS'):
++            voice = self._russian_voice()
++            threading.Thread(target=voice.warm, name='russian-voice-warmup', daemon=True).start()
+ 
+     def blend(self, spec):
+         names, ws = blend_weights(spec)
+@@ -837,6 +876,8 @@ class Tts:
+         """One sentence -> PCM at TTS_RATE. `text` may carry the speech markup (*word*, —, …).
+         `pace`: "stretch" (Kokoro at speed 1, the time scaled by 1/speed in the rubberband pass)
+         or "model" (Kokoro's own speed); without rubberband it is always "model"."""
++        if os.environ.get('CAPRI_TRIAL_NATIVE_SYNAPS') and re.search(r'[\u0400-\u052f]', text):
++            return self.russian_pcm(strip_markup(text), gap_before)
+         v = parse_voice(voice)
+         tempo = 1.0
+         if pace == 'stretch' and self.rubberband and abs(speed - 1.0) > 1e-3:
+@@ -874,6 +915,39 @@ class Tts:
+         return a
+ 
+ 
++    def _russian_voice(self):
++        trial_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++        if trial_root not in sys.path:
++            sys.path.insert(0, trial_root)
++        from russian_audio import Speech
++        if not hasattr(self, '_russian'):
++            voice = Speech(resident=True)
++            t = now_ms()
++            try:
++                voice.prepare()
++            except Exception as error:
++                log(f'tts: {voice.speaker} could not load ({type(error).__name__}); using Irina')
++                voice = Speech('irina')
++                voice.prepare()
++            self._russian = voice
++            log(f'tts Russian voice {voice.speaker} loaded in {now_ms() - t:.0f} ms')
++        return self._russian
++
++    def russian_pcm(self, text, gap_before):
++        import io
++        import wave
++        with wave.open(io.BytesIO(self._russian_voice().make_wav(text)), 'rb') as wav:
++            count = wav.getnframes()
++            rate = wav.getframerate()
++            audio = np.frombuffer(wav.readframes(count), dtype='<i2').astype(np.float32) / 32768
++        if rate != TTS_RATE and count:
++            audio = np.interp(np.linspace(0, count - 1, int(count * TTS_RATE / rate)),
++                              np.arange(count), audio).astype(np.float32)
++        if gap_before > 0:
++            audio = np.concatenate([np.zeros(int(gap_before * TTS_RATE), np.float32), audio])
++        return audio
++
++
+ def edge_silence(a):
+     """(head, tail) seconds of 10 ms frames below p95 - 40 dB at either end."""
+     n = len(a) // 240
+@@ -1747,11 +1821,9 @@ def dnd_on():
+ 
+ 
+ class Gate:
+-    """Nothing she says is heard with the screen locked or in a call (any other app capturing a
+-    real source; unknown counts as a call): checked before every sentence and every 0.35 s while
+-    one plays. An unprompted reply (she speaks without him asking) also stays silent with his
+-    do-not-disturb on (dunst paused), past the speech budget, past CAP_S for the reply, or after
+-    waiting STALE_S for its turn."""
++    """Check the lock and call state before each sentence and every 0.35 s during playback.
++    The Synaps trial permits answers to explicit voice requests during calls. Unprompted
++    speech also respects do-not-disturb, the speech budget, CAP_S and STALE_S."""
+ 
+     def __init__(self):
+         self.queued = {}         # id -> when its first sentence arrived
+@@ -1773,10 +1845,11 @@ class Gate:
+         self.queued, self.skipped, self.dropped, self.spent = {}, set(), set(), {}
+ 
+     def now_why(self, unprompted=True):
+-        """Why nothing she says may be heard now (any speech, his turns too): the lock, a call. When
+-        pactl can't tell, an unprompted reply stays silent; his own spoken turn goes on."""
++        """Return a reason to silence playback at this moment."""
+         if screen_locked() or self._cached('hint', 2.0, locked_hint):
+             return 'screen locked'
++        if not unprompted and os.environ.get('CAPRI_TRIAL_NATIVE_SYNAPS'):
++            return None
+         app = in_call()
+         if app is None:
+             return 'audio state unknown' if unprompted else None
+@@ -1848,6 +1921,7 @@ class Voice:
+         self.play_q = []         # (id, text, pcm, shapes, t_recv, synth_ms)
+         self.player = None       # the pw-play process now playing
+         self.playing = None      # ... and whose sentence it is
++        self.last_playback_end = None
+         self.hush_gen = 0
+         self.cv = threading.Condition(self.lock)
+         self.turns = []          # timings, last 20
+@@ -1867,7 +1941,18 @@ class Voice:
+             pass
+ 
+     # -- mic
+-    def listen_start(self, mode='hold', silence_s=1.0, max_s=0.0, echo='auto', sensitivity=0.5, handsfree=False):
++    def listen_start(self, mode='hold', silence_s=1.0, max_s=0.0, echo='auto', sensitivity=0.5,
++                     handsfree=False, followup=False):
++        followup_until = 0.0
++        if followup:
++            if mode != 'wake' or not RU_WAKE or self.cfg.get('wake_word') is False:
++                return
++            followup_until = now_ms() + FOLLOWUP_ARM_S * 1000
++            if self.rec is not None and self.rec_stop_at is None:
++                if self.cur.get('mode') == 'wake' and not self.cur.get('wake_call'):
++                    # Reuse the standing mic so the first word after the cue isn't lost to a reopen.
++                    self.cur['followup_until'] = followup_until
++                return
+         if self.rec is not None and self.cur.get('mode') == 'wake' and mode != 'wake' and self.rec_stop_at is None:
+             self.listen_cancel()          # his act wins over the standing wake stream; the avatar re-arms it after
+         # A capture that is closing (the toggle giving way to hands-free) is waited for, briefly.
+@@ -1897,14 +1982,21 @@ class Voice:
+                 refuse = 'WAKE PAUSED · IN A CALL' if app else 'WAKE PAUSED · AUDIO STATE UNKNOWN'
+             else:
+                 if self.wake is None:
+-                    self.wake, why = WakeEar.load()      # loaded the first time it is asked for, never before
+-                    if why:
+-                        log(f'wake: {why}')
+-                    self.wake_personal = wake_personal()
+-                    if self.wake_personal:
+-                        p = self.wake_personal
+-                        log(f"wake: his personal layer is on ({WAKE_PERSONAL}: {len(p.get('templates', []))} templates"
+-                            + (f", tau {p['tau']:.2f}" if 'templates' in p else '') + ')')
++                    if RU_WAKE:
++                        try:
++                            from capri_wake_ru import WakeModel
++                            self.wake = WakeModel()
++                        except (ImportError, OSError, RuntimeError) as e:
++                            log(f'wake: Russian model unavailable ({e})')
++                    else:
++                        self.wake, why = WakeEar.load()
++                        if why:
++                            log(f'wake: {why}')
++                        self.wake_personal = wake_personal()
++                        if self.wake_personal:
++                            p = self.wake_personal
++                            log(f"wake: his personal layer is on ({WAKE_PERSONAL}: {len(p.get('templates', []))} templates"
++                                + (f", tau {p['tau']:.2f}" if 'templates' in p else '') + ')')
+                 if self.wake is None:
+                     refuse = 'WAKE OFF · NO MODEL (capri-voice-setup)'
+         if refuse:
+@@ -1938,7 +2030,10 @@ class Voice:
+         else:
+             self.rec = subprocess.Popen(cmd + ['-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+         self._log_refusal(mode, None)
+-        if mode == 'wake':
++        if mode == 'wake' and RU_WAKE:
++            self.cur.update(echo='local Russian wake', sensitivity=sensitivity, followup_until=followup_until)
++            threading.Thread(target=self._wake_ru_loop, args=(self.rec, silence_s, self.cur, self.wake), daemon=True).start()
++        elif mode == 'wake':
+             echo = echo if echo in ('headphones', 'speakers') else sink_kind()
+             thr = self.wake.threshold(sensitivity)
+             if TEST and os.environ.get('CAPRI_VOICE_TEST_WAKE_THR'):
+@@ -2077,6 +2172,86 @@ class Voice:
+             self.wake_forced = False
+             return None
+ 
++    def _wake_ru_loop(self, p, silence_s, cur, model):
++        """Take one turn on a wake phrase or on the avatar's completed-playback signal."""
++        fd = p.stdout.fileno()
++        call = {'app': None}
++        watcher = None
++        opened, handed_off = False, False
++        followup = False
++        last_lock, quiet_until = now_ms(), 0.0
++        end_why, seed = None, None
++        try:
++            watcher = self._watch_calls(call)
++            with model.stream(cur['sensitivity']) as detector:
++                while self.rec_stop_at is None:
++                    if call['app']:
++                        end_why = 'call'
++                        break
++                    now = now_ms()
++                    if now - last_lock >= 900:
++                        last_lock = now
++                        if screen_locked():
++                            end_why = 'lock'
++                            break
++                    chunk = mic_chunk(p, fd)
++                    if chunk is None and p.poll() is None:
++                        continue
++                    if not chunk:
++                        end_why = 'mic lost'
++                        break
++                    if not opened:
++                        opened = True
++                        self.emit(ev='mic-open', mode='wake')
++                    if self.player is not None or self.play_q or self.say_q:
++                        quiet_until = now + DUPLEX_S * 1000
++                    armed_until = cur.get('followup_until', 0.0)
++                    followup_ready = armed_until > now
++                    if followup_ready and self.last_playback_end is not None:
++                        quiet_until = max(quiet_until, self.last_playback_end + DUPLEX_S * 1000)
++                    if now < quiet_until:
++                        detector.discard()
++                        continue
++                    if followup_ready:
++                        followup = True
++                        seed = chunk
++                        break
++                    seed = detector.feed(chunk)
++                    if seed is not None:
++                        break
++
++            if seed is not None and self.rec_stop_at is None:
++                end_why = 'call' if call['app'] else 'lock' if screen_locked() else None
++                if end_why is None and self.rec_stop_at is None:
++                    cur.update(t_mic_open=now_ms(), wake_call=call, followup=followup)
++                    min_frames = MIN_FRAMES['toggle' if followup else 'wake']
++                    ep = Endpointer(silence_s, max_s=WAKE_TURN_S, wait_s=WAKE_WAIT_S, min_frames=min_frames)
++                    if followup:
++                        log(f'mic: follow-up open ({WAKE_WAIT_S:.0f} s to start speaking)')
++                    else:
++                        self.wake_n['woke'] += 1
++                    self.emit(ev='wake', handsfree=False, followup=followup)
++                    self._listen_cue(p)
++                    handed_off = True
++                    self._rec_loop(p, VadStream(self.vad), ep, cur, seed=seed)
++                    end_why = cur.get('wake_end')
++        except (OSError, ValueError, RuntimeError) as e:
++            log(f'wake: Russian listener stopped ({e})')
++            if handed_off and self.rec is not p:
++                self.emit(ev='heard', text='', why="DIDN'T CATCH THAT", mode='wake')
++            else:
++                end_why = 'mic lost'
++        finally:
++            if watcher is not None:
++                watcher.terminate()
++            if self.rec is p:
++                p.terminate()
++                self.rec_buf = []
++                self.rec = None
++                self.emit(ev='mic-closed', mode='wake')
++            if end_why and (handed_off or not self.cancelled):
++                self.emit(ev='wake-end', why=end_why, app=call['app'] or '')
++
+     def _wake_loop(self, p, silence_s, cur):
+         """The wake word: one standing stream. Idle, the last 2.5 s stay in RAM and are scored every
+         80 ms; no level events. A candidate goes to Whisper (at most 12 in 10 min, else 10 min off);
+@@ -2495,6 +2670,7 @@ class Voice:
+                 opened = True
+                 cur['t_mic_open'] = t
+                 self.emit(ev='mic-open', mode='handsfree', echo=echo)
++                self._listen_cue(p)
+                 log(f"mic: open (+{t - cur['t_start']:.0f} ms, hands-free, {echo})")
+                 threading.Thread(target=self._watchdog, args=(p, cur, True), daemon=True).start()
+             if self.cancelled:
+@@ -2622,15 +2798,38 @@ class Voice:
+         if not cancelled and end_why:
+             self.emit(ev='handsfree-end', why=end_why, app=call['app'] or '')
+ 
+-    def _rec_loop(self, p, vs, ep, cur):
+-        opened, last_lvl, last_lock, fd = False, 0.0, now_ms(), p.stdout.fileno()
+-        cap = CAP_S_MODE[cur.get('mode', 'hold')] * 1000
++    def _rec_loop(self, p, vs, ep, cur, seed=None):
++        call = cur.get('wake_call')
++        mode = cur.get('mode', 'hold')
++        followup = cur.get('followup', False)
++        start_by = cur['t_mic_open'] + WAKE_WAIT_S * 1000 if followup else None
++        opened, last_lvl, last_lock, fd = seed is not None, 0.0, now_ms(), p.stdout.fileno()
++        cap = (WAKE_TURN_S if call is not None else CAP_S_MODE[mode]) * 1000
++        part = MIC_RATE * 2 // 50
++        saved = (seed[i:i + part] for i in range(0, len(seed), part)) if seed else iter(())
+         seen, dr = 0, None
+         while True:
++            if followup and self.player is not None:
++                self.listen_cancel()
++                break
++            if call is not None and call['app']:
++                cur['wake_end'] = 'call'
++                self.listen_cancel()
++                break
+             if self.rec_stop_at is not None and now_ms() >= self.rec_stop_at:
+                 break
++            if start_by is not None and not cur.get('t_speech'):
++                now = now_ms()
++                # The user gets five wall-clock seconds even if capture callbacks run late.
++                # Give speech that began at the boundary time to clear the VAD gate.
++                if now >= start_by and (not ep.in_speech or now >= start_by + ep.min_frames * FRAME_S * 1000):
++                    self._endpoint('nothing', ep, cur)
++                    break
+             if opened and self.rec_stop_at is None and now_ms() - cur['t_mic_open'] >= cap:
+                 log(f'mic: hard cap ({cap / 1000:.0f} s): sending what was heard')
++                if call is not None:
++                    self._endpoint('cap', ep, cur)
++                    break
+                 self.rec_stop_at = now_ms()
+             if now_ms() - last_lock >= 900:     # the lock closes any capture within 1 s
+                 last_lock = now_ms()
+@@ -2638,18 +2837,24 @@ class Voice:
+                     log('mic: the screen locked: capture cancelled')
+                     cur['refused'] = 'NO MIC · SCREEN LOCKED'
+                     self.listen_cancel()
+-            chunk = mic_chunk(p, fd)
++                    if call is not None:
++                        cur['wake_end'] = 'lock'
++            chunk = next(saved, None)
+             if chunk is None:
+-                if p.poll() is not None:
+-                    break
+-                continue
++                chunk = mic_chunk(p, fd)
++                if chunk is None and p.poll() is None:
++                    continue
+             if not chunk:
++                if call is not None and not self.cancelled:
++                    cur['wake_end'] = 'mic lost'
++                    self.listen_cancel()
+                 break
+             if not opened:
+                 opened = True
+                 cur['t_mic_open'] = now_ms()
+                 threading.Thread(target=self._watchdog, args=(p, cur), daemon=True).start()
+                 self.emit(ev='mic-open', mode=cur.get('mode', 'hold'))
++                self._listen_cue(p)
+                 log(f"mic: open (+{cur['t_mic_open'] - cur['t_start']:.0f} ms)")
+             if not self.cancelled:
+                 self.rec_buf.append(chunk)
+@@ -2703,9 +2908,10 @@ class Voice:
+         self.emit(ev='mic-closed', mode=cur.get('mode', 'hold'))
+         log('mic: closed (process gone)')
+         if cancelled:
+-            if cur.get('refused'):
++            why = cur.get('refused') or ('WAKE CANCELLED' if call is not None and cur.get('t_endpoint') else None)
++            if why:
+                 cur['t_heard'] = now_ms()
+-                self.emit(ev='heard', text='', why=cur['refused'], ms=self._ms(cur))
++                self.emit(ev='heard', text='', why=why, ms=self._ms(cur), mode=mode)
+             return
+         pcm = np.frombuffer(b''.join(buf), np.int16).astype(np.float32) / 32768.0
+         del buf
+@@ -2713,6 +2919,10 @@ class Voice:
+ 
+     def _endpoint(self, why, e, cur):
+         """The toggle's turn is over: send it (silence, cap), or close with nothing heard."""
++        if why == 'nothing' and cur.get('followup'):
++            log('mic: follow-up window expired')
++            self.listen_cancel()
++            return
+         cur['t_keyup'] = cur['t_endpoint'] = now_ms()
+         self.emit(ev='endpoint', why=why, speech_ms=round(e.speech * FRAME_S * 1000), silence_ms=round(e.trail * FRAME_S * 1000))
+         log(f'mic: endpoint ({why}; {e.speech * FRAME_S:.2f} s of speech, {e.trail * FRAME_S:.2f} s of silence)')
+@@ -2737,7 +2947,7 @@ class Voice:
+     def _drop(self, why, chars, speech_ms, dur, c):
+         """Not sent: a quiet DIDN'T CATCH THAT on her tag. Logged by length only, never words or audio."""
+         c['t_heard'] = now_ms()
+-        self.emit(ev='heard', text='', why="DIDN'T CATCH THAT", ms=self._ms(c))
++        self.emit(ev='heard', text='', why="DIDN'T CATCH THAT", ms=self._ms(c), mode=c.get('mode'))
+         log(f"heard: dropped ({why}; {chars} chars, {speech_ms:.0f} ms of speech in {dur:.1f} s{conf_s(c.get('conf'))})")
+ 
+     def _heard(self, pcm, vs, c):
+@@ -2751,7 +2961,8 @@ class Voice:
+             return self._sent(text, speech_ms, dur, c)
+         # Gate on speech before Whisper: it invents short phrases from silence and clicks.
+         if vs:
+-            span = speech_span(vs.p, c.get('mode', 'hold'))
++            speech_mode = 'toggle' if c.get('followup') else c.get('mode', 'hold')
++            span = speech_span(vs.p, speech_mode)
+             speech_ms = sum(x >= SPEECH_P for x in vs.p) * VAD_FRAME / MIC_RATE * 1000
+             if span is None:
+                 del pcm
+@@ -2777,11 +2988,40 @@ class Voice:
+         return self._sent(text, speech_ms, dur, c)
+ 
+     def _sent(self, text, speech_ms, dur, c):
++        call = c.get('wake_call')
++        if call is not None:
++            reason = 'call' if call['app'] else 'lock' if screen_locked() else None
++            if reason:
++                c['wake_end'] = reason
++            if reason or self.cfg.get('wake_word') is False:
++                self.emit(ev='heard', text='', why='WAKE CANCELLED', mode='wake')
++                return
+         why = junk(text, speech_ms, self.vocab) if text else 'empty'
+         if why:
+             return self._drop(why, len(text), speech_ms, dur, c)
+         c['t_heard'] = now_ms()
+-        self.emit(ev='heard', text=text, why='', ms=self._ms(c))
++        endpoint = os.environ.get('CAPRI_TRIAL_PET_ENDPOINT')
++        if endpoint:
++            trial_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++            if trial_root not in sys.path:
++                sys.path.insert(0, trial_root)
++            try:
++                from pet import send_phrase
++                if send_phrase(text, endpoint):
++                    self.emit(ev='heard', text='', why='CAPRI IS THINKING', ms=self._ms(c))
++                    return
++            except (ImportError, OSError, ValueError, RuntimeError):
++                log('Capri agent unavailable; showing local transcript')
++        self.emit(ev='heard', text=text, why='', ms=self._ms(c), mode=c.get('mode'))
++        if not os.environ.get('CAPRI_TRIAL_NATIVE_SYNAPS') and os.environ.get('CAPRI_TRIAL_STT') in ('en', 'ru'):
++            trial_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++            if trial_root not in sys.path:
++                sys.path.insert(0, trial_root)
++            try:
++                from bridge import avatar
++                avatar('say ' + ' '.join(text.split())[:300])
++            except (ImportError, OSError, RuntimeError):
++                log('trial transcript could not be displayed')
+         log(f"heard: {len(text)} chars in {c['stt_ms']:.0f} ms from {dur:.1f} s ({speech_ms:.0f} ms of speech{conf_s(c.get('conf'))})"
+             + (' (the draft)' if c.get('draft') else '') + (f" (held on {c['held_on']}x)" if c.get('held_on') else ''))
+ 
+@@ -2875,6 +3115,29 @@ class Voice:
+         while True:
+             self._play_one()
+ 
++    def _listen_cue(self, capture):
++        if RU_WAKE and not TEST:
++            threading.Thread(target=self._play_listen_cue, args=(capture,), daemon=True).start()
++
++    def _play_listen_cue(self, capture):
++        if self.rec is not capture or self.cancelled:
++            return
++        duration = 0.11
++        t = np.arange(round(TTS_RATE * duration), dtype=np.float32) / TTS_RATE
++        envelope = np.sin(np.pi * t / duration) ** 2
++        tone = np.sin(2 * np.pi * (700 * t + 150 * t**2 / duration))
++        data = (tone * envelope * (0.15 * 32767)).astype('<i2').tobytes()
++        player = self._player('listen cue')
++        if player is None:
++            return
++        feed(player, data)
++        try:
++            if player.wait(timeout=1.0) == 0:
++                log('mic: listen cue played')
++        except subprocess.TimeoutExpired:
++            player.kill()
++            player.wait()
++
+     def _player(self, sid):
+         """Her speech out: a pw-play process (Windows: its stand-in), or None."""
+         if WIN:
+@@ -2929,8 +3192,7 @@ class Voice:
+                   ms={'queued_to_audio': round(t0 - t_recv), 'synth': round(synth)})
+         log(f'say {sid}: {len(text)} chars, synth {synth:.0f} ms, recv->audio {t0 - t_recv:.0f} ms, {len(pcm) / TTS_RATE:.2f} s, '
+             f'gate {self.gate.check_ms:.0f} ms' + (' (unprompted)' if unprompted else '') + (', trimmed to the cap' if trimmed else ''))
+-        # Fed from a thread (pw-play takes its input in big gulps), so a sentence stops within
+-        # ~0.4 s if a call starts or the screen locks under it.
++        # Feed from another thread so playback can recheck the gate about every 0.4 s.
+         threading.Thread(target=feed, args=(p, data), daemon=True).start()
+         why, rc = None, None
+         while True:
+@@ -2944,6 +3206,7 @@ class Voice:
+             self.gate.played(len(pcm) / TTS_RATE if why is None else (now_ms() - t0) / 1000)
+         with self.cv:
+             self.player, self.playing = None, None
++            self.last_playback_end = now_ms()
+             hushed = gen != self.hush_gen or sid in self.gate.dropped
+         if why:
+             self.skip(sid, why)
+@@ -2972,6 +3235,12 @@ class Voice:
+     def handle(self, msg):
+         op = msg.get('op')
+         if op == 'config':
++            if RU_WAKE and 'wake_word' in msg:
++                self.cfg['wake_word'] = bool(msg['wake_word'])
++                if not self.cfg['wake_word']:
++                    if self.rec is not None and self.cur.get('mode') == 'wake':
++                        self.listen_cancel()
++                    self.wake = None
+             for k in ('voice', 'speed', 'flow', 'pace'):
+                 if k in msg:
+                     self.cfg[k] = msg[k]
+@@ -2997,7 +3266,7 @@ class Voice:
+             self.emit(ev='ready', cfg=self.cfg, features=FEATURES, named_mic=bool(SOURCE))
+         elif op == 'listen-start':
+             self.listen_start(msg.get('mode', 'hold'), float(msg.get('silence_s', 1.0)), float(msg.get('max_s', 0) or 0), msg.get('echo', 'auto'),
+-                              float(msg.get('sensitivity', 0.5)), bool(msg.get('handsfree')))
++                              float(msg.get('sensitivity', 0.5)), bool(msg.get('handsfree')), msg.get('followup') is True)
+         elif op == 'listen-drop':
+             self.hf_drop = True
+         elif op == 'listen-stop':
+diff --git a/tools/capri_voice_win.py b/tools/capri_voice_win.py
+index b8d7674e9c6545bbb5795907f682e5f17750c1a2..1f9a8ee4f85d7ef00ca66b4ca098bf9c9c3b60a5 100644
+--- a/tools/capri_voice_win.py
++++ b/tools/capri_voice_win.py
+@@ -15,6 +15,7 @@ The Windows-only packages (sounddevice, pycaw/comtypes, winrt) are imported wher
+ so the module imports on any OS and its pure parts are tested on Linux too
+ (tools/test_capri_voice.py). What only a real desktop can show is marked [VM] in docs/WINDOWS.md."""
+ import hmac, json, ntpath, os, queue, re, secrets, socket, subprocess, sys, threading, time, weakref
++from functools import lru_cache
+ 
+ STATE = None                  # capri-voice sets these (setup)
+ PLAYERS, DUCK_MATCH = [], None
+@@ -225,10 +226,69 @@ def _find(sd, name, kind):
+     return None
+ 
+ 
++@lru_cache(maxsize=1)
++def _wasapi_endpoint_pointer(library):
++    from ctypes import CDLL, POINTER, c_int, c_void_p
++    get_device = CDLL(library).PaWasapi_GetIMMDevice
++    get_device.argtypes = [c_int, POINTER(c_void_p)]
++    get_device.restype = c_int
++    return get_device
++
++
++def _wasapi_output_index(sd, endpoint_id):
++    from ctypes import POINTER, byref, c_void_p, cast
++    from pycaw.api.mmdeviceapi import IMMDevice
++    host = _wasapi(sd, 'output')
++    if host is None:
++        return None
++    try:
++        get_device = _wasapi_endpoint_pointer(sd._libname)
++    except (AttributeError, OSError):
++        return None
++    for index, device in enumerate(sd.query_devices()):
++        if device['hostapi'] != host[0] or not device['max_output_channels']:
++            continue
++        raw = c_void_p()
++        if get_device(index, byref(raw)) or not raw:
++            continue
++        endpoint = cast(raw, POINTER(IMMDevice))
++        endpoint.AddRef()  # PortAudio lends its pointer. The COM wrapper releases this reference.
++        actual_id = endpoint.GetId()
++        del endpoint
++        if actual_id == endpoint_id:
++            return index
++    return None
++
++
++def _windows_output(sd=None):
++    """Read the current Windows multimedia endpoint and its matching WASAPI device."""
++    from comtypes import COMError, CoInitialize, CoUninitialize
++    from pycaw.pycaw import AudioUtilities
++    initialized = False
++    try:
++        CoInitialize()
++        initialized = True
++    except COMError as error:
++        if error.hresult != -2147417850:  # RPC_E_CHANGED_MODE: use this thread's existing apartment.
++            raise OSError('could not initialize Windows Core Audio') from error
++    try:
++        item = AudioUtilities.GetSpeakers()
++        name, endpoint_id = item.FriendlyName or '', item.id
++        del item
++        with _PA:
++            index = _wasapi_output_index(sd, endpoint_id) if sd is not None else None
++        return name, endpoint_id, index
++    except COMError as error:
++        raise OSError('could not read the current Windows audio output') from error
++    finally:
++        if initialized:
++            CoUninitialize()
++
++
+ def _open(sd, cls, rate, device, kind, **kw):
+     """A WASAPI stream (shared mode, Windows resampling to our rate) on `device`: a name, the one
+     device `_named` finds and never another (LookupError when there is none), or None: WASAPI's
+-    default, else PortAudio's default host API."""
++    default input or the live Windows output."""
+     with _PA:
+         if getattr(sd, '_initialized', 1) <= 0:
+             _reload(sd)               # down since a start again failed: up again first
+@@ -248,6 +308,11 @@ def _open_at(sd, cls, rate, device, kind, **kw):
+         except Exception:
+             _went_stale((kind, device))
+             raise
++    if kind == 'output':
++        name, _, index = _windows_output(sd)
++        if index is None:
++            raise LookupError(f'current Windows audio output "{name}" is not in the WASAPI list')
++        return cls(device=index, **wasapi, **kw)
+     w = _wasapi(sd, kind)
+     if w is not None:
+         try:
+@@ -336,17 +401,64 @@ class Mic:
+         return 0
+ 
+ 
++def _start_playback(sd, rate, device, **callbacks):
++    """Open and start on the selected endpoint, recovering a stale default output."""
++    named = ('output', device) if device is not None else None
++    for attempt in range(2):
++        try:
++            stream = _open(sd, sd.RawOutputStream, rate, device, 'output', **callbacks)
++            _start(stream, named=named)
++            return stream
++        except (LookupError, OSError, sd.PortAudioError) as error:
++            last_error = error
++        if attempt or not _reload_due() or not _reload(sd):
++            break
++        log(f'audio: output start failed ({last_error}), retrying with the current device list')
++
++    if device is not None:
++        raise last_error
++
++    # Match the selected endpoint in MME, whose names are limited to 31 characters.
++    # The Windows mapper follows the current default if there is no unique match.
++    with _PA:
++        try:
++            name, _, _ = _windows_output()
++        except OSError:
++            name = ''
++        mme = next((api['devices'] for api in sd.query_hostapis() if api['name'] == 'MME'), ())
++        outputs = [(index, sd.query_devices(index)) for index in mme]
++        outputs = [(index, info['name']) for index, info in outputs if info['max_output_channels']]
++        matches = [index for index, label in outputs if label.casefold() == name[:31].casefold()]
++        index = matches[0] if len(matches) == 1 else next(
++            (number for number, label in outputs if label.endswith(' - Output')), None)
++        if index is None:
++            raise last_error
++        log(f'audio: output start failed ({last_error}), retrying on the current Windows output via MME')
++        stream = sd.RawOutputStream(device=index, samplerate=rate, channels=1, dtype='int16',
++                                    **callbacks)
++        _STREAMS.add(stream)
++        _start(stream)
++        return stream
++
++
+ class Player:
+     """Her speech out, shaped like the pw-play process it stands for: stdin.write/close, wait(timeout)
+     (subprocess.TimeoutExpired while it plays), kill. The stream stays on the device it opened."""
+ 
++    _last_route = None
++
+     def __init__(self, rate, device=None):
+         import sounddevice as sd
+         self.sd, self.buf, self.pos, self.eof = sd, bytearray(), 0, False
+         self.lk, self.done = threading.Lock(), threading.Event()
+         self.stdin = self
+-        self.stream = _open(sd, sd.RawOutputStream, rate, device, 'output', callback=self._fill, finished_callback=self.done.set)
+-        _start(self.stream, named=('output', device) if device is not None else None)
++        self.stream = _start_playback(sd, rate, device, callback=self._fill,
++                                      finished_callback=self.done.set)
++        info = sd.query_devices(self.stream.device)
++        route = (info['name'], sd.query_hostapis(info['hostapi'])['name'])
++        if route != Player._last_route:
++            Player._last_route = route
++            log(f'audio: playback on "{route[0]}" via {route[1]}')
+ 
+     def write(self, data):
+         with self.lk:
+@@ -405,18 +517,14 @@ HEADPHONES = re.compile(r'headphone|headset|earphone|earbud|hands-?free|airpods'
+ 
+ def sink_kind(with_id=False):
+     """'headphones' when the default output's name says so (Windows names endpoints "Headphones
+-    (...)", "Headset Earphone (...)"); else 'speakers'. with_id: (kind, (name, None))."""
+-    name = ''
++    (...)", "Headset Earphone (...)"); else 'speakers'. with_id: (kind, (name, endpoint id))."""
++    name, endpoint_id = '', None
+     try:
+-        import sounddevice as sd
+-        with _PA:
+-            w = _wasapi(sd, 'output')
+-            idx = w[1] if w and w[1] is not None and w[1] >= 0 else sd.default.device[1]
+-            name = sd.query_devices(idx)['name']
+-    except Exception:
++        name, endpoint_id, _ = _windows_output()
++    except OSError:
+         pass
+     kind = 'headphones' if HEADPHONES.search(name) else 'speakers'
+-    return (kind, (name, None)) if with_id else kind
++    return (kind, (name, endpoint_id)) if with_id else kind
+ 
+ 
+ # ---- the session: lock, calls, do-not-disturb --------------------------------------------------
+@@ -524,31 +632,57 @@ def consent_entries():
+     return out
+ 
+ 
+-def capturing_app(entries, own_exe):
+-    """The app using the mic now (a call, a recorder), from the privacy store: its last use started
+-    and hasn't stopped (stop == 0). Ours (own_exe, this Python) doesn't count."""
++def desktop_capture_starts(paths):
++    """Oldest running instance for each executable, as a Windows FILETIME."""
++    import psutil
++
++    names = {ntpath.basename(path) for path in paths}
++    starts = {}
++    for process in psutil.process_iter(('name',)):
++        if (process.info['name'] or '').lower() not in names or not process.is_running():
++            continue
++        try:
++            path = ntpath.normcase(process.exe())
++            if path in paths:
++                started = 116444736000000000 + round(process.create_time() * 10_000_000)
++                starts[path] = min(starts.get(path, started), started)
++        except psutil.NoSuchProcess:
++            continue
++    return starts
++
++
++def capturing_app(entries, own_exe, desktop_starts=desktop_capture_starts):
++    """Find an ongoing mic use other than ours. A desktop app's unfinished privacy entry
++    can outlive the process or even the installed version, so confirm its live executable."""
+     own = ntpath.normcase(own_exe) if own_exe else None      # (Windows paths, on any OS: the tests)
++    candidates = {}
++    package = None
+     for name, packaged, start, stop in entries:
+         if not start or stop:
+             continue
+         if packaged:
+-            return name.split('_')[0]
++            package = name.split('_')[0]
++            break
+         path = name.replace('#', '\\')
+-        if own and ntpath.normcase(path) == own:
++        key = ntpath.normcase(path)
++        if key == own:
+             continue
+-        return ntpath.splitext(ntpath.basename(path))[0] or 'an app'
+-    return None
++        candidates[key] = (path, start)
++    if candidates:
++        starts = desktop_starts(candidates.keys())
++        for key, (path, start) in candidates.items():
++            if key in starts and starts[key] <= start:
++                return ntpath.splitext(ntpath.basename(path))[0] or 'an app'
++    return package
+ 
+ 
+ def in_call():
+     """The app capturing the mic (a call), '' if none, None if it can't be told."""
+     try:
+-        e = consent_entries()
++        entries = consent_entries()
++        return None if entries is None else (capturing_app(entries, sys.executable) or '')
+     except Exception:
+-        e = None
+-    if e is None:
+         return None
+-    return capturing_app(e, sys.executable) or ''
+ 
+ 
+ class CallWatch:
+diff --git a/tools/test_capri_voice.py b/tools/test_capri_voice.py
+index 957b76ffa91abd5cb50386e38ccf165ce6ecebbc..11e91112422c91dd0ec3f6113b028ad3b030f69a 100644
+--- a/tools/test_capri_voice.py
++++ b/tools/test_capri_voice.py
+@@ -356,10 +356,14 @@ class FakeSd:
+     MIC = 'Microphone (USB Audio Device Pro)'
+     BT = 'Headset Microphone (WH-1000XM4 Hands-Free)'
+ 
++    class PortAudioError(RuntimeError):
++        pass
++
+     def __init__(self, later=()):
+         self.opened, self.streams, self.later, self.extra, self.gone = [], [], list(later), [], set()
+         self.busy = set()             # listed, but opening them fails (held exclusively, mic privacy)
+         self._initialized, self.restarts, self.fail_start, self.no_stream_start = 1, 0, False, False
++        self.output_index = 6
+ 
+     def drop(self, name):
+         """A headset out of range: its streams end by themselves (finished_callback, as WASAPI's do)."""
+@@ -387,32 +391,35 @@ class FakeSd:
+         self.restarts += 1
+         self.extra, self.later = [n for n in self.extra + self.later if n not in self.gone], []
+ 
+-    def query_hostapis(self):
++    def query_hostapis(self, index=None):
+         assert self._initialized > 0, 'PortAudio not initialized'
+-        return [{'name': 'MME', 'default_input_device': 0, 'default_output_device': -1},
++        hostapis = [{'name': 'MME', 'default_input_device': 0, 'default_output_device': -1},
+                 {'name': 'Windows DirectSound', 'default_input_device': 2, 'default_output_device': -1},
+                 {'name': 'Windows WASAPI', 'default_input_device': 4, 'default_output_device': 6}]
++        return hostapis if index is None else hostapis[index]
+ 
+-    def query_devices(self):
++    def query_devices(self, index=None):
+         assert self._initialized > 0, 'PortAudio not initialized'
+         d = lambda i, name, api, cin, cout: {'index': i, 'name': name, 'hostapi': api, 'max_input_channels': cin, 'max_output_channels': cout}
+-        return [d(0, 'Microsoft Sound Mapper - Input', 0, 2, 0), d(1, self.MIC[:31], 0, 2, 0),
++        devices = [d(0, 'Microsoft Sound Mapper - Input', 0, 2, 0), d(1, self.MIC[:31], 0, 2, 0),
+                 d(2, 'Primary Sound Capture Driver', 1, 2, 0), d(3, self.MIC, 1, 2, 0),
+                 d(4, 'Microphone (Realtek(R) Audio)', 2, 2, 0), d(5, self.MIC, 2, 1, 0),
+                 d(6, 'Speakers (Realtek(R) Audio)', 2, 0, 2), d(7, 'Headset (USB)', 2, 0, 2)] + \
+             [d(8 + i, name, 2, 1, 0) for i, name in enumerate(self.extra)]
++        return devices if index is None else devices[index]
+ 
+     class WasapiSettings:
+         def __init__(self, auto_convert):
+             self.auto_convert = auto_convert
+ 
+     class Stream:
+-        def __init__(self, sd, name=None, finished=None):
++        def __init__(self, sd, name=None, finished=None, device=None):
+             self.sd, self.active, self.closed, self.name, self.finished = sd, True, False, name, finished
++            self.device = device
+ 
+         def start(self):
+             if self.sd.no_stream_start:
+-                raise RuntimeError('Error starting stream: Unanticipated host error')
++                raise self.sd.PortAudioError('Error starting stream: Unanticipated host error')
+ 
+         def end(self):
+             """It goes inactive: its finished_callback runs (PortAudio's, on abort and close too)."""
+@@ -433,7 +440,7 @@ class FakeSd:
+         if name in self.gone or name in self.busy:
+             raise RuntimeError('Error opening RawInputStream: Unanticipated host error [PaErrorCode -9999]')
+         self.opened.append(('input', kw))
+-        self.streams.append(self.Stream(self, name, kw.get('finished_callback')))
++        self.streams.append(self.Stream(self, name, kw.get('finished_callback'), kw.get('device')))
+         return self.streams[-1]
+ 
+     RawOutputStream = RawInputStream
+@@ -453,6 +460,7 @@ class NamedMic(unittest.TestCase):
+         self.logged = []
+         for p in (mock.patch.object(win, '_clock', lambda: self.t), mock.patch.object(win, '_reloaded_at', None),
+                   mock.patch.object(win, '_stale', False), mock.patch.object(win, '_failing', set()),
++                  mock.patch.object(win, '_windows_output', self.current_output),
+                   mock.patch.object(win, 'log', lambda *a: self.logged.append(' '.join(map(str, a))))):
+             p.start()
+             self.addCleanup(p.stop)
+@@ -488,6 +496,20 @@ class NamedMic(unittest.TestCase):
+         p.kill()
+         self.assertEqual((p.wait(0), self.sd.opened.pop()[1]['device']), (1, 7))
+ 
++    def current_output(self, sd=None):
++        index = self.sd.output_index
++        return self.sd.query_devices(index)['name'], f'endpoint-{index}', index if sd else None
++
++    def test_playback_follows_the_current_windows_output(self):
++        for index in (6, 7, 6):
++            self.sd.output_index = index
++            player = win.Player(24000)
++            try:
++                self.assertEqual(player.stream.device, index)
++            finally:
++                player.kill()
++                player.wait(0)
++
+     def use(self, sd):
+         self.sd = sd
+         p = mock.patch.dict(sys.modules, {'sounddevice': sd})
+@@ -651,8 +673,9 @@ class NamedMic(unittest.TestCase):
+         sd.no_stream_start = True
+         with self.assertRaises(RuntimeError):
+             win.Mic(16000, FakeSd.MIC)
+-        with self.assertRaises(RuntimeError):
+-            win.Player(24000)
++        with mock.patch.object(win, '_reload_due', return_value=False):
++            with self.assertRaises(RuntimeError):
++                win.Player(24000, 'Headset (USB)')
+         self.assertEqual(len(sd.streams), 2)
+         self.assertTrue(all(s.closed for s in sd.streams), 'both closed')
+         self.assertEqual([s for s in win._STREAMS if not s.closed], [])
+@@ -771,8 +794,13 @@ class Calls(unittest.TestCase):
+         py = r'C:\Users\h\AppData\Local\synaps-avatar\voice\python.exe'
+         own = (py.replace('\\', '#'), False, 133, 0)
+         self.assertIsNone(win.capturing_app([own], py), 'her own capture is not a call')
+-        discord = (r'C:#Users#h#AppData#Local#Discord#app-1.0#Discord.exe', False, 133, 0)
+-        self.assertEqual(win.capturing_app([own, discord], py), 'Discord')
++        path = r'C:\Users\h\AppData\Local\Discord\app-1.0\Discord.exe'
++        discord = (path.replace('\\', '#'), False, 133, 0)
++        self.assertEqual(win.capturing_app([own, discord], py, lambda _: {path.lower(): 132}), 'Discord')
++        self.assertIsNone(win.capturing_app([discord], py, lambda _: {}), 'process exited without a stop time')
++        self.assertIsNone(win.capturing_app([discord], py, lambda _: {path.lower(): 134}), 'process restarted after the capture')
++        updated = path.lower().replace('app-1.0', 'app-2.0')
++        self.assertIsNone(win.capturing_app([discord], py, lambda _: {updated: 132}), 'a different version is running')
+         self.assertIsNone(win.capturing_app([(discord[0], False, 133, 134)], py), 'stopped: not now')
+         self.assertIsNone(win.capturing_app([(discord[0], False, 0, 0)], py), 'never used')
+         self.assertEqual(win.capturing_app([('MSTeams_8wekyb3d8bbwe', True, 133, 0)], py), 'MSTeams')

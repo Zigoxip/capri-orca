@@ -1,0 +1,9 @@
+{
+  "rocket": null,
+  "telegram": {
+    "personal": false,
+    "prefixes": [],
+    "chats": [],
+    "aliases": {}
+  }
+}

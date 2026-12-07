@@ -1,0 +1,4 @@
+{
+  "voice": "qwen-capri",
+  "recognition": "turbo-cuda"
+}

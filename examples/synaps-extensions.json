@@ -1,0 +1,30 @@
+{
+  "Commentary": {
+    "name": "capri_commentary",
+    "script": "commentary_history.py",
+    "description": "Recent screen comments for Capri chat.",
+    "permissions": ["privacy.llm_content", "tools.register"],
+    "hooks": ["before_message"]
+  },
+  "Axel": {
+    "name": "axel",
+    "script": "axel_wsl.py",
+    "description": "Local Axel memory for Capri through WSL Ubuntu.",
+    "permissions": ["privacy.llm_content", "session.lifecycle", "tools.register"],
+    "hooks": ["before_message", "on_session_start", "on_session_end"]
+  },
+  "Marstek": {
+    "name": "capri_marstek",
+    "script": "marstek_monitor.py",
+    "description": "Read measurements from the local Marstek Monitor service.",
+    "permissions": ["tools.register"],
+    "hooks": []
+  },
+  "Messages": {
+    "name": "capri_messages",
+    "script": "message_history.py",
+    "description": "Messenger history and user-requested Telegram sends.",
+    "permissions": ["tools.register", "tools.intercept", "privacy.llm_content"],
+    "hooks": ["before_message", "before_tool_call", "on_message_complete"]
+  }
+}
